@@ -2,13 +2,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {afterEach, beforeEach, describe, expect, it, vi} from "vitest";
+import {ApiError} from "@lodestar/api";
 import {createBeaconConfig} from "@lodestar/config";
 import {getConfig} from "@lodestar/config/test-utils";
 import {SecretKey} from "@lodestar/native/blst";
 import {ForkName} from "@lodestar/params";
 import {ssz} from "@lodestar/types";
-import {toRootHex} from "@lodestar/utils";
-import {BidLedger} from "../../../src/services/bidLedger.js";
+import {ErrorAborted, FetchError, TimeoutError, toRootHex} from "@lodestar/utils";
+import {BidLedger, BidLedgerError, BidLedgerErrorCode} from "../../../src/services/bidLedger.js";
 import {ObservedBlock} from "../../../src/services/blockObserver.js";
 import {BuilderSigner} from "../../../src/services/builderSigner.js";
 import {CommitmentJournal} from "../../../src/services/commitmentJournal.js";
@@ -16,8 +17,8 @@ import {type OfferEligibility, isOfferEligible} from "../../../src/services/offe
 import {type OrderMetadata, parseOrderMetadata} from "../../../src/services/orderMetadata.js";
 import {PayloadStore} from "../../../src/services/payloadStore.js";
 import {ProposerPreferencesTracker} from "../../../src/services/proposerPreferencesTracker.js";
-import {Revealer, RevealerOptions} from "../../../src/services/revealer.js";
-import {getApiClientStub, mockApiResponse} from "../utils/apiStub.js";
+import {Revealer, RevealerOptions, isRetryableRevealError} from "../../../src/services/revealer.js";
+import {getApiClientStub, mockApiErrorResponse, mockApiResponse} from "../utils/apiStub.js";
 import {createBiddingModules, getPayloadSourceStub} from "../utils/bidding.js";
 import {ClockMock} from "../utils/clock.js";
 import {getMockedLogger} from "../utils/logger.js";
@@ -70,6 +71,7 @@ describe("Revealer", () => {
 
   /** Block that selected a bid for a payload, optionally recorded as our bid and retained */
   function selectedBlock({
+    value = 5,
     recordBid = true,
     retainPayload = true,
     orderMetadata,
@@ -77,6 +79,7 @@ describe("Revealer", () => {
     parentHash,
     parentRoot = Buffer.alloc(32, 4),
   }: {
+    value?: number;
     recordBid?: boolean;
     retainPayload?: boolean;
     orderMetadata?: OrderMetadata;
@@ -90,6 +93,7 @@ describe("Revealer", () => {
     const signedBid = block.message.body.signedExecutionPayloadBid;
     signedBid.message.slot = slot;
     signedBid.message.builderIndex = builderIndex;
+    signedBid.message.value = value;
     signedBid.message.parentBlockHash = payload.executionPayload.parentHash;
     signedBid.message.parentBlockRoot = parentRoot;
     signedBid.message.blockHash = payload.executionPayload.blockHash;
@@ -102,7 +106,7 @@ describe("Revealer", () => {
         parentBlockHash: toRootHex(signedBid.message.parentBlockHash),
         parentBlockRoot: toRootHex(signedBid.message.parentBlockRoot),
         blockHash,
-        valueGwei: 5,
+        valueGwei: value,
         signedBidRoot: toRootHex(ssz.gloas.SignedExecutionPayloadBid.hashTreeRoot(signedBid)),
       });
     }
@@ -119,6 +123,28 @@ describe("Revealer", () => {
       signedBid,
     };
   }
+
+  it("compares a losing bid only with retained revisions for the selected parent", async () => {
+    const observed = selectedBlock({recordBid: false, retainPayload: false});
+    observed.signedBid.message.builderIndex = 3;
+    const bid = observed.signedBid.message;
+    for (const [index, valueGwei] of [1_000_000_000, 2_000_000_000, 3_000_000_000].entries()) {
+      ledger.recordRevision({
+        slot,
+        parentBlockHash: toRootHex(bid.parentBlockHash),
+        parentBlockRoot: index === 2 ? toRootHex(Buffer.alloc(32, 99)) : toRootHex(bid.parentBlockRoot),
+        blockHash: toRootHex(Buffer.alloc(32, index + 1)),
+        valueGwei,
+        signedBidRoot: toRootHex(Buffer.alloc(32, index + 1)),
+      });
+    }
+    await revealer.onBlock(observed);
+    expect(logger.info).toHaveBeenCalledWith(
+      "Execution payload bid not selected",
+      expect.objectContaining({value: "2.00000 ETH"})
+    );
+    expect(api.beacon.publishExecutionPayloadEnvelope).not.toHaveBeenCalled();
+  });
 
   it.each([
     {branch: "FULL", parentHash: Buffer.alloc(32, 10), parentRoot: Buffer.alloc(32, 4)},
@@ -305,6 +331,142 @@ describe("Revealer", () => {
     await revealing;
     expect(api.beacon.publishExecutionPayloadEnvelope).toHaveBeenCalledOnce();
     expect(ledger.hasPublishedReveal(observed.blockRoot)).toBe(true);
+  });
+
+  it("retries a transient publish failure within the reveal window", async () => {
+    const observed = selectedBlock();
+    api.beacon.publishExecutionPayloadEnvelope
+      .mockResolvedValueOnce(await mockApiErrorResponse(503))
+      .mockResolvedValueOnce(mockApiResponse({}));
+
+    await revealer.onBlock(observed);
+
+    expect(api.beacon.publishExecutionPayloadEnvelope).toHaveBeenCalledTimes(2);
+    expect(logger.debug).toHaveBeenCalledWith(
+      "Retrying execution payload reveal",
+      expect.objectContaining({attempt: 2})
+    );
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(ledger.hasPublishedReveal(observed.blockRoot)).toBe(true);
+  });
+
+  it("retries a publish request that timed out", async () => {
+    const observed = selectedBlock();
+    api.beacon.publishExecutionPayloadEnvelope
+      .mockRejectedValueOnce(new TimeoutError("request"))
+      .mockResolvedValueOnce(mockApiResponse({}));
+
+    await revealer.onBlock(observed);
+
+    expect(api.beacon.publishExecutionPayloadEnvelope).toHaveBeenCalledTimes(2);
+    // Each request is limited to less than the reveal window, the default request timeout would use it up
+    const cutoffMs = config.getSlotComponentDurationMs(ForkName.gloas, config.PAYLOAD_ATTESTATION_DUE_BPS);
+    for (const [i, [, init]] of api.beacon.publishExecutionPayloadEnvelope.mock.calls.entries()) {
+      expect(init?.timeoutMs, `publish call ${i}`).toBeLessThan(cutoffMs);
+    }
+    expect(ledger.hasPublishedReveal(observed.blockRoot)).toBe(true);
+  });
+
+  it.each([
+    {requestTimeout: 500, attemptTimeout: 500},
+    {requestTimeout: 10_000, attemptTimeout: 1000},
+  ])(
+    "limits a publish request to $attemptTimeout ms with a request timeout of $requestTimeout ms",
+    async ({requestTimeout, attemptTimeout}) => {
+      createRevealer({requestTimeout});
+      api.beacon.publishExecutionPayloadEnvelope.mockResolvedValue(mockApiResponse({}));
+
+      await revealer.onBlock(selectedBlock());
+
+      expect(api.beacon.publishExecutionPayloadEnvelope).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        expect.objectContaining({timeoutMs: attemptTimeout})
+      );
+    }
+  );
+
+  it.each([
+    {msToCutoff: 1200, limited: true},
+    {msToCutoff: 1199, limited: false},
+  ])("limits a publish request sent $msToCutoff ms before the cutoff: $limited", async ({msToCutoff, limited}) => {
+    const cutoffMs = config.getSlotComponentDurationMs(ForkName.gloas, config.PAYLOAD_ATTESTATION_DUE_BPS);
+    vi.spyOn(clock, "msFromSlot").mockReturnValue(cutoffMs - msToCutoff);
+    api.beacon.publishExecutionPayloadEnvelope.mockResolvedValue(mockApiResponse({}));
+
+    await revealer.onBlock(selectedBlock());
+
+    // The last request that can be sent before the cutoff uses the request timeout of the api client
+    expect(api.beacon.publishExecutionPayloadEnvelope).toHaveBeenCalledOnce();
+    expect(api.beacon.publishExecutionPayloadEnvelope.mock.calls[0][1]?.timeoutMs).toBe(limited ? 1000 : undefined);
+  });
+
+  it("only retries failures that can resolve while the reveal window is open", () => {
+    const fetchFailure = new FetchError(
+      "http://127.0.0.1:9596",
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:9596"), {code: "ECONNREFUSED"}),
+      })
+    );
+    const inputError = new FetchError(
+      "invalid-url",
+      new TypeError("Failed to parse URL from invalid-url", {
+        cause: Object.assign(new Error("Invalid URL"), {input: "invalid-url", code: "ERR_INVALID_URL"}),
+      })
+    );
+    const ledgerError = new BidLedgerError(
+      {code: BidLedgerErrorCode.INVALID_BID_VALUE, valueGwei: -1},
+      "invalid bid value"
+    );
+    const route = "publishExecutionPayloadEnvelope";
+
+    expect(isRetryableRevealError(new ApiError("unavailable", 503, route))).toBe(true);
+    expect(isRetryableRevealError(new TimeoutError("request"))).toBe(true);
+    expect(isRetryableRevealError(fetchFailure)).toBe(true);
+    expect(isRetryableRevealError(new ApiError("bad request", 400, route))).toBe(false);
+    expect(isRetryableRevealError(new ApiError("not found", 404, route))).toBe(false);
+    expect(isRetryableRevealError(inputError)).toBe(false);
+    expect(isRetryableRevealError(new ErrorAborted("request"))).toBe(false);
+    expect(isRetryableRevealError(ledgerError)).toBe(false);
+    expect(isRetryableRevealError(Error("decode failed"))).toBe(false);
+  });
+
+  it("does not retry a rejected envelope", async () => {
+    const observed = selectedBlock();
+    api.beacon.publishExecutionPayloadEnvelope.mockResolvedValue(await mockApiErrorResponse(400));
+
+    await expect(revealer.onBlock(observed)).rejects.toThrow();
+
+    expect(api.beacon.publishExecutionPayloadEnvelope).toHaveBeenCalledOnce();
+    expect(ledger.hasPublishedReveal(observed.blockRoot)).toBe(false);
+  });
+
+  it("stops retrying once a reveal can no longer start before the cutoff", async () => {
+    const observed = selectedBlock();
+    const cutoffMs = config.getSlotComponentDurationMs(ForkName.gloas, config.PAYLOAD_ATTESTATION_DUE_BPS);
+    // Within the window when the block arrives, at the cutoff after the first failed attempt
+    vi.spyOn(clock, "msFromSlot").mockReturnValueOnce(0).mockReturnValue(cutoffMs);
+    api.beacon.publishExecutionPayloadEnvelope.mockResolvedValue(await mockApiErrorResponse(503));
+
+    await expect(revealer.onBlock(observed)).rejects.toThrow();
+
+    expect(api.beacon.publishExecutionPayloadEnvelope).toHaveBeenCalledOnce();
+    expect(ledger.hasPublishedReveal(observed.blockRoot)).toBe(false);
+  });
+
+  it("does not start a retry after a delayed timer crosses the cutoff", async () => {
+    vi.useFakeTimers();
+    const observed = selectedBlock();
+    const cutoffMs = config.getSlotComponentDurationMs(ForkName.gloas, config.PAYLOAD_ATTESTATION_DUE_BPS);
+    const now = vi.spyOn(clock, "msFromSlot").mockReturnValue(cutoffMs - 250);
+    api.beacon.publishExecutionPayloadEnvelope.mockResolvedValue(await mockApiErrorResponse(503));
+    const result = expect(revealer.onBlock(observed)).rejects.toThrow("Reveal retry cutoff passed");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.beacon.publishExecutionPayloadEnvelope).toHaveBeenCalledOnce();
+    now.mockReturnValue(cutoffMs + 1);
+    await vi.advanceTimersByTimeAsync(200);
+    await result;
+    expect(api.beacon.publishExecutionPayloadEnvelope).toHaveBeenCalledOnce();
+    expect(ledger.hasPublishedReveal(observed.blockRoot)).toBe(false);
   });
 
   it("rejects a selected bid of our builder that was not recorded", async () => {

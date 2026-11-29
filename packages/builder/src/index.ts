@@ -3,6 +3,7 @@ export {type BuilderApi, validateHttpBidResponseTiming} from "./api/impl.js";
 export {Builder, type BuilderOptions} from "./builder.js";
 export {defaultOptions} from "./defaults.js";
 export {type Metrics, getMetrics} from "./metrics.js";
+export {ProportionalBidPolicy} from "./services/bidPolicy.js";
 export {type Keypair} from "./services/builderSigner.js";
 export {MAX_BID_REVISIONS_PER_SLOT} from "./services/commitmentLimits.js";
 export {MAX_ADDITIONAL_GOSSIP_IDENTITIES} from "./services/gossipStages.js";

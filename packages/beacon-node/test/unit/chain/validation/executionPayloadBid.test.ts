@@ -2,7 +2,7 @@ import {beforeEach, describe, expect, it, vi} from "vitest";
 import {createBeaconConfig, createChainForkConfig} from "@lodestar/config";
 import {config as configDef} from "@lodestar/config/default";
 import {FAR_FUTURE_EPOCH, ForkName, PAYLOAD_BUILDER_VERSION, SLOTS_PER_EPOCH} from "@lodestar/params";
-import {IBeaconStateView} from "@lodestar/state-transition";
+import {ETH_TO_GWEI, IBeaconStateView} from "@lodestar/state-transition";
 import {ssz} from "@lodestar/types";
 import {toRootHex} from "@lodestar/utils";
 import {ExecutionPayloadBidErrorCode} from "../../../../src/chain/errors/index.js";
@@ -36,6 +36,14 @@ describe("validateGossipExecutionPayloadBid", () => {
   let chain: MockedBeaconChain;
   let signedBid: ReturnType<typeof ssz.gloas.SignedExecutionPayloadBid.defaultValue>;
 
+  function activeBuilder(balance: number): ReturnType<typeof ssz.gloas.Builder.defaultValue> {
+    const builder = ssz.gloas.Builder.defaultValue();
+    builder.depositEpoch = 0;
+    builder.withdrawableEpoch = FAR_FUTURE_EPOCH;
+    builder.balance = balance;
+    return builder;
+  }
+
   function mockState(overrides: Partial<{builder: ReturnType<typeof ssz.gloas.Builder.defaultValue>}> = {}) {
     const builder = overrides.builder ?? ssz.gloas.Builder.defaultValue();
     return {
@@ -46,6 +54,7 @@ describe("validateGossipExecutionPayloadBid", () => {
       getBuilder: () => builder,
       getRandaoMix: () => randaoMix,
       canBuilderCoverBid: () => true,
+      getBuilderBidLimit: () => Math.floor(builder.balance / ETH_TO_GWEI),
       latestExecutionPayloadBid: {blockHash: Buffer.alloc(32, 0)},
     } as unknown as IBeaconStateView;
   }
@@ -67,10 +76,7 @@ describe("validateGossipExecutionPayloadBid", () => {
     proposerPreferences.message.validatorIndex = proposerIndex;
     vi.mocked(chain.proposerPreferencesPool.get).mockReturnValue(proposerPreferences);
     chain.executionPayloadBidPool.getBestBid.mockReturnValue(null);
-    const builder = ssz.gloas.Builder.defaultValue();
-    builder.depositEpoch = 0;
-    builder.withdrawableEpoch = FAR_FUTURE_EPOCH;
-    chain.regen.getBlockSlotState.mockResolvedValue(mockState({builder}));
+    chain.regen.getBlockSlotState.mockResolvedValue(mockState({builder: activeBuilder(ETH_TO_GWEI)}));
     signedBid = ssz.gloas.SignedExecutionPayloadBid.defaultValue();
     signedBid.message.slot = 2;
     signedBid.message.parentBlockRoot = parentBlockRoot;
@@ -84,13 +90,13 @@ describe("validateGossipExecutionPayloadBid", () => {
     expect(await validateGossipExecutionPayloadBid(chain, signedBid)).toEqual({proposerIndex});
     expect(chain.bls.verifySignatureSets).toHaveBeenCalledOnce();
     expect(
-      chain.seenExecutionPayloadBids.isKnown(
+      chain.seenExecutionPayloadBids.get(
         signedBid.message.slot,
         signedBid.message.builderIndex,
         toRootHex(parentBlockHash),
         toRootHex(parentBlockRoot)
       )
-    ).toBe(true);
+    ).toEqual({count: 1, limit: 1});
   });
 
   describe("gossip branch identity and proposer pool", () => {
@@ -125,6 +131,7 @@ describe("validateGossipExecutionPayloadBid", () => {
         generateProtoBlock({blockRoot, executionPayloadBlockHash: hash, executionPayloadGasLimit: 60_000_000})
       );
       const builder = ssz.gloas.Builder.defaultValue();
+      builder.balance = ETH_TO_GWEI;
       builder.depositEpoch = 0;
       builder.withdrawableEpoch = FAR_FUTURE_EPOCH;
       const state = mockState({builder});
@@ -160,7 +167,7 @@ describe("validateGossipExecutionPayloadBid", () => {
       chain.forkChoice.shouldBuildOnFull.mockReturnValue(true);
       const revision = {...branches[0], message: {...branches[0].message, value: 20_000_000, blockHash: root(10)}};
       await expect(validateGossipExecutionPayloadBid(chain, revision)).rejects.toMatchObject({
-        type: {code: ExecutionPayloadBidErrorCode.BID_ALREADY_KNOWN},
+        type: {code: ExecutionPayloadBidErrorCode.BID_LIMIT_REACHED},
       });
       expect(chain.bls.verifySignatureSets).toHaveBeenCalledTimes(3);
       expect(pool.getBestBid(2, toRootHex(root(5)), toRootHex(root(4)))?.signedBid).toBe(branches[0]);
@@ -172,13 +179,14 @@ describe("validateGossipExecutionPayloadBid", () => {
       await expect(validateGossipExecutionPayloadBid(chain, empty)).rejects.toMatchObject({
         type: {code: ExecutionPayloadBidErrorCode.INCOMPATIBLE_WITH_HEAD},
       });
-      expect(chain.seenExecutionPayloadBids.isKnown(2, 0, toRootHex(root(6)), toRootHex(root(4)))).toBe(false);
+      expect(chain.seenExecutionPayloadBids.get(2, 0, toRootHex(root(6)), toRootHex(root(4)))).toBeUndefined();
       chain.forkChoice.shouldBuildOnFull.mockReturnValue(false);
       await expect(validateGossipExecutionPayloadBid(chain, empty)).resolves.toEqual({proposerIndex: 0});
     });
 
     it("requires the predicted direct parent at an epoch boundary", async () => {
       signedBid.message.slot = SLOTS_PER_EPOCH;
+      chain.forkChoice.getHead.mockReturnValue({...head, slot: SLOTS_PER_EPOCH - 1});
       const parent = bid(3, 6);
       await expect(validateGossipExecutionPayloadBid(chain, parent)).rejects.toMatchObject({
         type: {code: ExecutionPayloadBidErrorCode.INCOMPATIBLE_WITH_HEAD},
@@ -216,10 +224,37 @@ describe("validateGossipExecutionPayloadBid", () => {
     });
   });
 
-  it("ignores an already known bid", async () => {
-    await validateGossipExecutionPayloadBid(chain, signedBid);
+  it("accepts one bid per ETH of builder balance for the same slot and parent", async () => {
+    chain.regen.getBlockSlotState.mockResolvedValue(mockState({builder: activeBuilder(2 * ETH_TO_GWEI)}));
+    for (const value of [1, 2]) {
+      signedBid.message.value = value;
+      await validateGossipExecutionPayloadBid(chain, signedBid);
+    }
+    signedBid.message.value = 3;
     await expect(validateGossipExecutionPayloadBid(chain, signedBid)).rejects.toMatchObject({
-      type: {code: ExecutionPayloadBidErrorCode.BID_ALREADY_KNOWN},
+      type: {code: ExecutionPayloadBidErrorCode.BID_LIMIT_REACHED, bidLimit: 2},
+    });
+    // the bid past the limit is dropped before state regen
+    expect(chain.regen.getBlockSlotState).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores a bid from a builder with less than 1 ETH of balance", async () => {
+    chain.regen.getBlockSlotState.mockResolvedValue(mockState({builder: activeBuilder(ETH_TO_GWEI - 1)}));
+    await expect(validateGossipExecutionPayloadBid(chain, signedBid)).rejects.toMatchObject({
+      type: {code: ExecutionPayloadBidErrorCode.BID_LIMIT_REACHED, bidLimit: 0},
+    });
+  });
+
+  it("does not exceed the bid limit with concurrent bids", async () => {
+    const higherBid = ssz.gloas.SignedExecutionPayloadBid.clone(signedBid);
+    higherBid.message.value = signedBid.message.value + 1;
+    const results = await Promise.allSettled([
+      validateGossipExecutionPayloadBid(chain, signedBid),
+      validateGossipExecutionPayloadBid(chain, higherBid),
+    ]);
+    expect(results.map((result) => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(results.find((result) => result.status === "rejected")?.reason).toMatchObject({
+      type: {code: ExecutionPayloadBidErrorCode.BID_LIMIT_REACHED},
     });
   });
 
@@ -344,10 +379,7 @@ describe("validateGossipExecutionPayloadBid", () => {
   });
 
   it("rejects on insufficient builder balance", async () => {
-    const builder = ssz.gloas.Builder.defaultValue();
-    builder.depositEpoch = 0;
-    builder.withdrawableEpoch = FAR_FUTURE_EPOCH;
-    const mockedState = mockState({builder});
+    const mockedState = mockState({builder: activeBuilder(ETH_TO_GWEI)});
     (mockedState as any).canBuilderCoverBid = () => false;
     chain.regen.getBlockSlotState.mockResolvedValue(mockedState);
     await expect(validateGossipExecutionPayloadBid(chain, signedBid)).rejects.toMatchObject({

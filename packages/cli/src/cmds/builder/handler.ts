@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import {getClient} from "@lodestar/api";
 import {
+  ExecutionEngineError,
+  ExecutionEngineErrorCode,
   ExecutionPayloadStatus,
   JsonRpcHttpClient,
   RegistryMetricCreator,
@@ -16,10 +18,13 @@ import {
   MAX_ADDITIONAL_PROPOSER_PREFERENCES_SOURCES,
   MAX_BID_REVISIONS_PER_SLOT,
   type PayloadSource,
+  ProportionalBidPolicy,
   getMetrics,
   validateHttpBidResponseTiming,
 } from "@lodestar/builder";
+import {ChainForkConfig} from "@lodestar/config";
 import {getNodeLogger} from "@lodestar/logger/node";
+import {ForkName} from "@lodestar/params";
 import {fromHex, isValidHttpUrl, toPrintableUrl} from "@lodestar/utils";
 import {getBeaconConfigFromArgs} from "../../config/beaconParams.js";
 import {GlobalArgs} from "../../options/index.js";
@@ -188,6 +193,9 @@ export async function builderHandler(args: IBuilderCliArgs & GlobalArgs): Promis
     throw Error("Cannot put zero address as an executionFeeRecipient");
   }
 
+  // Before the keystore is loaded and the builder waits for genesis, the fork and its activation
+  validateBiddingArgs(args, config);
+
   const keypair = await loadBuilderKeypair(logger, args.keystore, args.keystorePassword, args.builderPubkey);
 
   const gossipIdentities = await loadGossipIdentities(logger, args["bidding.gossipIdentitiesFile"]);
@@ -256,20 +264,35 @@ export async function builderHandler(args: IBuilderCliArgs & GlobalArgs): Promis
       {signal: abortController.signal, logger}
     );
     return new EnginePayloadSource(toPrintableUrl(executionUrl), {
-      notifyForkchoiceUpdate: async (fork, headBlockHash, safeBlockHash, finalizedBlockHash, payloadAttributes) => {
-        const {payloadStatus, payloadId} = await engine.notifyForkchoiceUpdate(
-          fork,
-          headBlockHash,
-          safeBlockHash,
-          finalizedBlockHash,
-          payloadAttributes
-        );
-        if (payloadStatus.status === ExecutionPayloadStatus.INVALID) {
-          throw Error(`Invalid prepare payload, validationError=${payloadStatus.validationError ?? ""}`);
+      notifyForkchoiceUpdate: async (
+        fork,
+        headBlockHash,
+        safeBlockHash,
+        finalizedBlockHash,
+        payloadAttributes,
+        _custodyColumns,
+        signal
+      ) => {
+        try {
+          const {payloadStatus, payloadId} = await engine.notifyForkchoiceUpdate(
+            fork,
+            headBlockHash,
+            safeBlockHash,
+            finalizedBlockHash,
+            payloadAttributes,
+            signal
+          );
+          if (payloadStatus.status === ExecutionPayloadStatus.INVALID) {
+            throw Error(`Invalid prepare payload, validationError=${payloadStatus.validationError ?? ""}`);
+          }
+          return payloadId;
+        } catch (e) {
+          if (e instanceof ExecutionEngineError && e.type.code === ExecutionEngineErrorCode.SYNCING) return null;
+          throw e;
         }
-        return payloadId;
       },
-      getPayload: async (fork, payloadId) => (await engine.getPayload(fork, payloadId)) as EnginePayloadResult,
+      getPayload: async (fork, payloadId, signal) =>
+        (await engine.getPayload(fork, payloadId, signal)) as EnginePayloadResult,
     });
   };
 
@@ -395,6 +418,7 @@ export async function builderHandler(args: IBuilderCliArgs & GlobalArgs): Promis
     proposerPreferences: {sources: proposerPreferencesSources, timeoutMs: proposerPreferencesTimeout},
     assumedIdentity,
     reveal: {
+      requestTimeout: args.requestTimeout,
       cutoffBps: args["reveal.cutoffBps"],
       adversarialWithholdExecutionPayload: args["adversarial.withhold.executionPayload"],
       adversarialDelayExecutionPayload: args["adversarial.delay.executionPayload"],
@@ -458,4 +482,49 @@ function parseAssumedIdentity(
     throw new YargsError(`assumeBuilderBalanceGwei must be a positive safe integer, got ${balanceGwei}`);
   }
   return {index, balanceGwei};
+}
+
+/**
+ * The bidding and reveal options are only used once the builder is active and builds for a slot, an invalid value
+ * would otherwise show as a builder that never bids or reveals.
+ */
+function validateBiddingArgs(args: IBuilderCliArgs, config: ChainForkConfig): void {
+  for (const [option, value, maximum] of [
+    ["bidding.deadlineBps", args["bidding.deadlineBps"], 20_001],
+    ["reveal.cutoffBps", args["reveal.cutoffBps"] ?? config.PAYLOAD_ATTESTATION_DUE_BPS, 10_000],
+  ] as const) {
+    // Constructor sessions support bidding into the proposal slot. The bounded
+    // Engine fork bridge retains its separate pre-slot deadline restriction.
+    if (!Number.isSafeInteger(value) || value <= 0 || value >= maximum) {
+      throw new YargsError(`Invalid ${option}=${value}, must be an integer within (0, ${maximum})`);
+    }
+  }
+
+  const getPayloadTimeout = args["bidding.getPayloadTimeout"];
+  const slotDurationMs = config.getSlotDurationMs(ForkName.gloas);
+  if (!Number.isSafeInteger(getPayloadTimeout) || getPayloadTimeout <= 0 || getPayloadTimeout > slotDurationMs) {
+    throw new YargsError(
+      `Invalid bidding.getPayloadTimeout=${getPayloadTimeout}, must be a positive integer not above the slot duration of ${slotDurationMs} ms`
+    );
+  }
+
+  const minOperatingBalanceGwei = args["bidding.minOperatingBalanceGwei"];
+  if (!Number.isSafeInteger(minOperatingBalanceGwei) || minOperatingBalanceGwei < 0) {
+    throw new YargsError(
+      `Invalid bidding.minOperatingBalanceGwei=${minOperatingBalanceGwei}, must be a non-negative safe integer`
+    );
+  }
+
+  try {
+    new ProportionalBidPolicy({
+      shareBps: args["bidding.shareBps"],
+      fixedCostGwei: args["bidding.fixedCostGwei"],
+      minValueGwei: args["bidding.minValueGwei"],
+      maxValueGwei: args["bidding.maxValueGwei"],
+      subsidyGwei: args["bidding.subsidyGwei"],
+      subsidyUntilSlot: args["bidding.subsidyUntilSlot"],
+    });
+  } catch (e) {
+    throw new YargsError(`Invalid bidding options: ${(e as Error).message}`);
+  }
 }

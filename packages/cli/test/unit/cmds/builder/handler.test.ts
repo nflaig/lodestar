@@ -27,6 +27,12 @@ describe("cmds / builder / args handler", () => {
       logFileLevel: LogLevel.debug,
       dataDir: testFilesDir,
       executionFeeRecipient: VALID_FEE_RECIPIENT,
+      "bidding.deadlineBps": builderOptions["bidding.deadlineBps"].default,
+      "bidding.getPayloadTimeout": builderOptions["bidding.getPayloadTimeout"].default,
+      "bidding.minOperatingBalanceGwei": builderOptions["bidding.minOperatingBalanceGwei"].default,
+      "bidding.shareBps": builderOptions["bidding.shareBps"].default,
+      "bidding.fixedCostGwei": builderOptions["bidding.fixedCostGwei"].default,
+      "bidding.minValueGwei": builderOptions["bidding.minValueGwei"].default,
       "bidding.updateIntervalMs": 0,
       "bidding.updateCutoffBps": 1000,
       "bidding.maxRevisionsPerSlot": 256,
@@ -57,6 +63,34 @@ describe("cmds / builder / args handler", () => {
     expect(init).toHaveBeenCalledWith(
       expect.objectContaining({bidding: expect.objectContaining({deferUnusedGossipStages: flag ?? false})})
     );
+  });
+
+  it.each([
+    {"bidding.deadlineBps": 0},
+    {"bidding.deadlineBps": 20_001},
+    {"bidding.getPayloadTimeout": 0},
+    {"bidding.getPayloadTimeout": 12_001},
+    {"bidding.minOperatingBalanceGwei": -1},
+    {"bidding.shareBps": 10_001},
+    {"bidding.subsidyGwei": -1},
+    {"bidding.subsidyUntilSlot": -1},
+    {"reveal.cutoffBps": 10_000},
+  ])("rejects invalid bidding/reveal options before loading keys: %s", async (args) => {
+    const load = vi.spyOn(keyLoader, "loadBuilderKeypair");
+    await expect(runBuilderHandler({"params.GLOAS_FORK_EPOCH": "0", ...args})).rejects.toThrow("Invalid");
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  it("retains native construction deadlines after slot start", async () => {
+    const marker = Error("STOP_BEFORE_KEYS");
+    vi.spyOn(keyLoader, "loadBuilderKeypair").mockRejectedValue(marker);
+    await expect(
+      runBuilderHandler({
+        "params.GLOAS_FORK_EPOCH": "0",
+        "bidding.deadlineBps": 10_200,
+        "payload.constructorUrl": "http://127.0.0.1:8547",
+      })
+    ).rejects.toBe(marker);
   });
 
   it("Should reject unscheduled Gloas", async () => {

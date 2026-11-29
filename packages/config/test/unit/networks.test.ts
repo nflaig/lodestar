@@ -1,8 +1,26 @@
 import {describe, expect, it} from "vitest";
-import {ForkName} from "@lodestar/params";
+import {ForkName, SLOTS_PER_EPOCH} from "@lodestar/params";
 import {getEphemeryChainConfig} from "../../src/chainConfig/networks/ephemery.js";
 import {createForkConfig} from "../../src/index.js";
 import {genesisData, networksChainConfig} from "../../src/networks.js";
+
+describe("hoodi Gloas boundary", () => {
+  it("uses the rescheduled fork and gas limit with the unchanged genesis identity", () => {
+    const config = createForkConfig(networksChainConfig.hoodi);
+    const forkSlot = 143616 * SLOTS_PER_EPOCH;
+    expect(genesisData.hoodi).toEqual({
+      genesisTime: 1742213400,
+      genesisValidatorsRoot: "0x212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f",
+    });
+    expect(forkSlot).toBe(4595712);
+    expect(genesisData.hoodi.genesisTime + forkSlot * 12).toBe(1797361944);
+    expect(config.getForkName(forkSlot - 1)).toBe(ForkName.fulu);
+    expect(config.getForkName(forkSlot)).toBe(ForkName.gloas);
+    expect(config.getForkInfoAtEpoch(143616).version).toEqual(Uint8Array.from([0x80, 0x00, 0x09, 0x10]));
+    expect(config.getScheduledGasLimit(143615)).toBeUndefined();
+    expect(config.getScheduledGasLimit(143616)).toBe(200000000);
+  });
+});
 
 describe("plataberget network", () => {
   it("has the expected genesis identity and schedules", () => {

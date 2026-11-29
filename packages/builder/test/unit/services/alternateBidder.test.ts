@@ -1236,6 +1236,31 @@ describe("alternate parent bidder", () => {
     });
   });
 
+  it.each([3, 99])("validates fresh primary duties despite a tracked head (proposer=%s)", async (proposer) => {
+    const m = setup();
+    const event = attributes(1, 1);
+    m.headTracker.onHead({
+      slot: 0,
+      block: toRootHex(event.data.parentBlockRoot),
+      state: toRootHex(Buffer.alloc(32, 1)),
+      payloadStatus: "full",
+      epochTransition: false,
+      currentEpochDependentRoot: toRootHex(dependentRoot),
+      nextEpochDependentRoot: toRootHex(dependentRoot),
+      executionOptimistic: false,
+    });
+    m.api.validator.getProposerDutiesV2.mockResolvedValue(
+      mockApiResponse({
+        data: [{slot: 1, validatorIndex: proposer, pubkey: Buffer.alloc(48, 3)}],
+        meta: {executionOptimistic: false, dependentRoot: toRootHex(dependentRoot)},
+      })
+    );
+    m.start(event);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(m.api.validator.getProposerDutiesV2).toHaveBeenCalledOnce();
+    expect(m.payloadSource.prepare).toHaveBeenCalledTimes(proposer === 3 ? 1 : 0);
+  });
+
   it("does not hand off to a new slot or another proposer", async () => {
     for (const changed of ["slot", "proposer"]) {
       const m = setup({primaryHandoff: true}, [], true);
