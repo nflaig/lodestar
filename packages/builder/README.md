@@ -144,7 +144,7 @@ uncertain send.
 
 ### Temporary Hoodi fork transition
 
-The temporary Hoodi branch keeps `--assumeBuilderIndex` and
+The temporary fork transition options keep `--assumeBuilderIndex` and
 `--assumeBuilderBalanceGwei` together. Before Gloas it uses that identity, then
 checks its public key against the registry. A different registered index stops
 bidding rather than signing with the wrong identity.
@@ -626,6 +626,19 @@ with `--bidding.deadlineBps 9250` on a 12-second network, the primary bids 900 m
 before the proposal slot, followed by stages at 300 ms before and at the slot boundary.
 Propagation and commitment persistence add latency, so measure arrival times before
 choosing a schedule. A stage at or after the boundary may miss an early proposer.
+
+For an explicitly planned fork launch, each additional identity may also specify
+`assumeBuilderIndex` and `assumeBuilderBalanceGwei` together. The index must be a
+nonnegative safe integer and the balance a positive safe integer in gwei. These
+assumptions are used only when starting before Gloas; after Gloas, startup resolves
+the actual registry identity. A process started before the fork verifies each
+assumed identity by public key as the registry becomes available. An unexpected
+index disables that identity. Other identities continue independently. Duplicate
+public keys or indices still prevent startup. Only use these fields when the
+pending deposits and their order have been independently checked.
+Registry polling is once per epoch. If the fork-boundary request still sees a
+pre-fork head, confirmation can take until the following epoch; this is not an
+immediate registry check before every bid.
 
 There is one construction session. Each extra stage uses the latest durable primary
 snapshot, computes a bid under its own balance and unsettled liabilities, and signs
