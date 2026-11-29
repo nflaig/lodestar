@@ -8,7 +8,7 @@ import {getConfig} from "@lodestar/config/test-utils";
 import {SecretKey} from "@lodestar/native/blst";
 import {ForkName, SLOTS_PER_EPOCH} from "@lodestar/params";
 import {ssz} from "@lodestar/types";
-import {ErrorAborted, defer, toRootHex} from "@lodestar/utils";
+import {ErrorAborted, defer, toHex, toRootHex} from "@lodestar/utils";
 import {Builder, BuilderModules} from "../../src/builder.js";
 import {AsyncCommitmentJournal} from "../../src/services/asyncCommitmentJournal.js";
 import {BlockObserver, ObservedBlock} from "../../src/services/blockObserver.js";
@@ -191,6 +191,161 @@ describe("Builder", () => {
       })
     ).rejects.toThrow("GOSSIP_STAGES_REQUIRE_COMMITMENT_DIRECTORY");
     expect(api.events.eventstream).not.toHaveBeenCalled();
+  });
+
+  it("starts all five assumed identities before Gloas and verifies every staged pubkey after the fork", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "builder-fork-identities-"));
+    const keypairs = [
+      modules.opts.keypair,
+      ...[2, 3, 4, 5].map((byte) => {
+        const secretKey = SecretKey.fromBytes(Buffer.alloc(32, byte));
+        return {secretKey, publicKey: secretKey.toPublicKey()};
+      }),
+    ];
+    const trackers: BuilderStatusTracker[] = [];
+    const poll = BuilderStatusTracker.prototype.poll;
+    const scheduledPoll = vi.spyOn(BuilderStatusTracker.prototype, "poll").mockImplementation(async function (
+      this: BuilderStatusTracker
+    ) {
+      trackers.push(this);
+    });
+    vi.spyOn(AsyncCommitmentJournal, "start").mockImplementation(async () => {
+      const journal = Object.create(AsyncCommitmentJournal.prototype) as AsyncCommitmentJournal;
+      vi.spyOn(journal, "prune").mockResolvedValue();
+      vi.spyOn(journal, "close").mockResolvedValue();
+      return journal;
+    });
+    api.beacon.getGenesis.mockResolvedValue(
+      mockApiResponse({
+        data: {...ssz.phase0.Genesis.defaultValue(), genesisTime: Math.floor(Date.now() / 1000)},
+      })
+    );
+    Object.assign(api, {config: {getSpec: vi.fn().mockResolvedValue(mockApiResponse({data: {}, meta: undefined}))}});
+    api.node.getSyncingStatus.mockResolvedValue(
+      mockApiResponse({
+        data: {headSlot: 0, syncDistance: 0, isSyncing: false, isOptimistic: false, elOffline: false},
+      })
+    );
+    let builder: Builder | undefined;
+    try {
+      builder = await Builder.init({
+        ...modules.opts,
+        config: getConfig(ForkName.gloas, 1),
+        commitmentDir: directory,
+        assumedIdentity: {index: 0, balanceGwei: 10_000_000_000},
+        payloadSource: {...modules.opts.payloadSource, supportsUpdates: true},
+        bidding: {...biddingOptions, updateIntervalMs: 25},
+        gossipIdentities: keypairs.slice(1).map((keypair, i) => ({
+          keypair,
+          deadlineBps: [9750, 9930, 10000, 10200][i],
+          assumedIdentity: {index: i + 1, balanceGwei: 10_000_000_000},
+        })),
+      });
+      expect(api.beacon.getStateBuilders).not.toHaveBeenCalled();
+      expect(trackers).toHaveLength(5);
+      for (let i = 1; i < 5; i++) {
+        expect(logger.info).toHaveBeenCalledWith(
+          "Initialized staged gossip identity",
+          expect.objectContaining({builderIndex: i})
+        );
+      }
+      scheduledPoll.mockRestore();
+      api.beacon.getStateBuilders.mockImplementation(async ({builderIds}) => {
+        const index = keypairs.findIndex((keypair) => toHex(keypair.publicKey.toBytes()) === builderIds?.[0]);
+        expect(index).toBeGreaterThanOrEqual(0);
+        return mockApiResponse({
+          data: [
+            {
+              index: index === 2 ? 9 : index,
+              status: "active",
+              builder: {
+                ...ssz.gloas.Builder.defaultValue(),
+                pubkey: keypairs[index].publicKey.toBytes(),
+                balance: 9_000_000_000,
+              },
+            },
+          ],
+          meta: {executionOptimistic: false, finalized: false},
+        });
+      });
+      for (const tracker of trackers) await poll.call(tracker, 1);
+      expect(api.beacon.getStateBuilders).toHaveBeenCalledTimes(5);
+      expect(trackers[1].getStatus()).toEqual({status: undefined, balance: undefined});
+      for (const i of [0, 2, 3, 4]) expect(trackers[i].getStatus()).toEqual({status: "active", balance: 9_000_000_000});
+      expect(logger.error).toHaveBeenCalledWith("Builder index differs from the assumed one, not bidding", {
+        assumed: 2,
+        actual: 9,
+        epoch: 1,
+      });
+    } finally {
+      await builder?.close();
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  });
+
+  it("ignores staged assumptions when starting after Gloas and uses the actual registry identity", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "builder-registered-identities-"));
+    const secretKey = SecretKey.fromBytes(Buffer.alloc(32, 2));
+    const extra = {secretKey, publicKey: secretKey.toPublicKey()};
+    const keypairs = [modules.opts.keypair, extra];
+    vi.spyOn(BuilderStatusTracker.prototype, "poll").mockResolvedValue();
+    vi.spyOn(AsyncCommitmentJournal, "start").mockImplementation(async () => {
+      const journal = Object.create(AsyncCommitmentJournal.prototype) as AsyncCommitmentJournal;
+      vi.spyOn(journal, "prune").mockResolvedValue();
+      vi.spyOn(journal, "close").mockResolvedValue();
+      return journal;
+    });
+    api.beacon.getGenesis.mockResolvedValue(
+      mockApiResponse({
+        data: {...ssz.phase0.Genesis.defaultValue(), genesisTime: Math.floor(Date.now() / 1000)},
+      })
+    );
+    Object.assign(api, {config: {getSpec: vi.fn().mockResolvedValue(mockApiResponse({data: {}, meta: undefined}))}});
+    api.node.getSyncingStatus.mockResolvedValue(
+      mockApiResponse({
+        data: {headSlot: 0, syncDistance: 0, isSyncing: false, isOptimistic: false, elOffline: false},
+      })
+    );
+    api.beacon.getStateBuilders.mockImplementation(async ({builderIds}) => {
+      const index = keypairs.findIndex((keypair) => toHex(keypair.publicKey.toBytes()) === builderIds?.[0]);
+      expect(index).toBeGreaterThanOrEqual(0);
+      return mockApiResponse({
+        data: [
+          {
+            index,
+            status: "active",
+            builder: {
+              ...ssz.gloas.Builder.defaultValue(),
+              pubkey: keypairs[index].publicKey.toBytes(),
+              balance: 9_000_000_000,
+            },
+          },
+        ],
+        meta: {executionOptimistic: false, finalized: false},
+      });
+    });
+    let builder: Builder | undefined;
+    try {
+      builder = await Builder.init({
+        ...modules.opts,
+        commitmentDir: directory,
+        assumedIdentity: {index: 98, balanceGwei: 10_000_000_000},
+        payloadSource: {...modules.opts.payloadSource, supportsUpdates: true},
+        bidding: {...biddingOptions, updateIntervalMs: 25},
+        gossipIdentities: [
+          {keypair: extra, deadlineBps: 9750, assumedIdentity: {index: 99, balanceGwei: 10_000_000_000}},
+        ],
+      });
+      expect(api.beacon.getStateBuilders).toHaveBeenCalledTimes(2);
+      expect(logger.info).toHaveBeenCalledWith(
+        "Initialized staged gossip identity",
+        expect.objectContaining({builderIndex: 1})
+      );
+      expect(logger.info).not.toHaveBeenCalledWith("Assuming builder identity until the Gloas fork", expect.anything());
+    } finally {
+      await builder?.close();
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
   });
 
   it("forwards alternate gossip options through initialization to the bidder", async () => {

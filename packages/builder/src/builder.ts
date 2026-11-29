@@ -79,8 +79,8 @@ export type BuilderOptions = {
   logger: Logger;
   config: ChainForkConfig;
   keypair: Keypair;
-  /** Additional registered identities, each used once per parent at its scheduled gossip time. */
-  gossipIdentities?: {keypair: Keypair; deadlineBps: number}[];
+  /** Additional identities, each used once per parent at its scheduled gossip time. */
+  gossipIdentities?: {keypair: Keypair; deadlineBps: number; assumedIdentity?: AssumedBuilderIdentity}[];
   abortController: AbortController;
   api: ApiClient;
   clock?: ClockOptions;
@@ -370,13 +370,20 @@ export class Builder {
     try {
       for (const entry of additional) {
         const signer = new BuilderSigner(config, entry.keypair, assertCanSign);
-        const identity = await resolveGossipBuilderIdentity(api, signer.getPubkeyHex(), signal);
+        const assumedGossip = clock.getCurrentEpoch() < config.GLOAS_FORK_EPOCH ? entry.assumedIdentity : undefined;
+        const identity = assumedGossip
+          ? await resolveBuilderIdentity(api, logger, signer.getPubkeyHex(), signal, clock, config, assumedGossip)
+          : await resolveGossipBuilderIdentity(api, signer.getPubkeyHex(), signal);
         if ([index, ...gossipIdentities.map(({stage}) => stage.builderIndex)].includes(identity.index))
           throw Error("GOSSIP_STAGE_DUPLICATE_IDENTITY");
-        const statusTracker = new BuilderStatusTracker(api, logger, identity.index, null, {
-          status: identity.status,
-          balance: identity.builder.balance,
-        });
+        const statusTracker = new BuilderStatusTracker(
+          api,
+          logger,
+          identity.index,
+          null,
+          {status: identity.status, balance: identity.builder.balance},
+          assumedGossip !== undefined ? signer.getPubkeyHex() : undefined
+        );
         const extraLedger = new BidLedger();
         const extraBidStore = new BidStore();
         if (!opts.commitmentDir) throw Error("GOSSIP_STAGES_REQUIRE_COMMITMENT_DIRECTORY");

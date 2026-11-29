@@ -5,7 +5,13 @@ import {Logger} from "@lodestar/utils";
 import {YargsError} from "../../util/index.js";
 import {loadBuilderKeypair} from "./loadKeypair.js";
 
-type Entry = {keystore: string; keystorePassword: string; builderPubkey?: string; deadlineBps: number};
+type Entry = {
+  keystore: string;
+  keystorePassword: string;
+  builderPubkey?: string;
+  deadlineBps: number;
+  assumedIdentity?: NonNullable<BuilderOptions["gossipIdentities"]>[number]["assumedIdentity"];
+};
 
 export function parseGossipIdentities(value: unknown): Entry[] {
   if (!Array.isArray(value) || value.length > MAX_ADDITIONAL_GOSSIP_IDENTITIES)
@@ -25,11 +31,25 @@ export function parseGossipIdentities(value: unknown): Entry[] {
       !Number.isSafeInteger(item.deadlineBps)
     )
       throw new YargsError(`Invalid gossip identity at index ${index}`);
+    let assumedIdentity: Entry["assumedIdentity"];
+    if (item.assumeBuilderIndex !== undefined || item.assumeBuilderBalanceGwei !== undefined) {
+      if (
+        typeof item.assumeBuilderIndex !== "number" ||
+        !Number.isSafeInteger(item.assumeBuilderIndex) ||
+        item.assumeBuilderIndex < 0 ||
+        typeof item.assumeBuilderBalanceGwei !== "number" ||
+        !Number.isSafeInteger(item.assumeBuilderBalanceGwei) ||
+        item.assumeBuilderBalanceGwei <= 0
+      )
+        throw new YargsError(`Invalid assumed gossip identity at index ${index}`);
+      assumedIdentity = {index: item.assumeBuilderIndex, balanceGwei: item.assumeBuilderBalanceGwei};
+    }
     return {
       keystore: item.keystore,
       keystorePassword: item.keystorePassword,
       builderPubkey: item.builderPubkey,
       deadlineBps: item.deadlineBps,
+      assumedIdentity,
     };
   });
 }
@@ -48,7 +68,7 @@ export async function loadGossipIdentities(
       path.resolve(path.dirname(filename), entry.keystorePassword),
       entry.builderPubkey
     );
-    identities.push({keypair, deadlineBps: entry.deadlineBps});
+    identities.push({keypair, deadlineBps: entry.deadlineBps, assumedIdentity: entry.assumedIdentity});
   }
   return identities;
 }
