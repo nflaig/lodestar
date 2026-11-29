@@ -629,7 +629,7 @@ choosing a schedule. A stage at or after the boundary may miss an early proposer
 
 For an explicitly planned fork launch, each additional identity may also specify
 `assumeBuilderIndex` and `assumeBuilderBalanceGwei` together. The index must be a
-nonnegative safe integer and the balance a positive safe integer in gwei. These
+safe integer of zero or greater and the balance a positive safe integer in gwei. These
 assumptions are used only when starting before Gloas; after Gloas, startup resolves
 the actual registry identity. A process started before the fork verifies each
 assumed identity by public key as the registry becomes available. An unexpected
