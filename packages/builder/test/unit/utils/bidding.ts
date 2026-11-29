@@ -13,6 +13,7 @@ import {BidStore} from "../../../src/services/bidStore.js";
 import {BuilderSigner} from "../../../src/services/builderSigner.js";
 import {EnvelopePublisher} from "../../../src/services/envelopePublisher.js";
 import {GossipStage} from "../../../src/services/gossipStages.js";
+import {HeadTracker} from "../../../src/services/headTracker.js";
 import {PayloadOrchestrator} from "../../../src/services/payloadOrchestrator.js";
 import {PayloadSource} from "../../../src/services/payloadSource.js";
 import {PayloadStore} from "../../../src/services/payloadStore.js";
@@ -52,6 +53,7 @@ export function createBiddingModules({
   clock,
   builderSigner,
   proposerPreferencesTracker,
+  headTracker = new HeadTracker(),
   payloadStore,
   payloadSource,
   signal,
@@ -70,9 +72,12 @@ export function createBiddingModules({
   clock: IClock;
   builderSigner: BuilderSigner;
   proposerPreferencesTracker: ProposerPreferencesTracker;
+  headTracker?: HeadTracker;
   payloadStore: PayloadStore;
   payloadSource: PayloadSource;
   signal: AbortSignal;
+  /** Timeout in milliseconds of requests to the beacon node */
+  requestTimeout?: number;
   index?: BuilderIndex;
   getBuilderStatus?: () => {status: BuilderStatus | undefined; balance: number | undefined};
   revealOptions?: Partial<RevealerOptions>;
@@ -81,7 +86,14 @@ export function createBiddingModules({
   retainCommitment?: ConstructorParameters<typeof BidPublisher>[0]["retainCommitment"];
   updateOptions?: Partial<BidderOptions>;
   canRetainAlternate?: () => boolean;
-}): {ledger: BidLedger; bidStore: BidStore; bidder: Bidder; revealer: Revealer; bidPublisher: BidPublisher} {
+}): {
+  ledger: BidLedger;
+  bidStore: BidStore;
+  bidder: Bidder;
+  revealer: Revealer;
+  bidPublisher: BidPublisher;
+  headTracker: HeadTracker;
+} {
   const ledger = new BidLedger();
   const bidStore = new BidStore();
   const bidPublisher = new BidPublisher({
@@ -112,6 +124,7 @@ export function createBiddingModules({
       bidPublisher,
       bidStore,
       proposerPreferencesTracker,
+      headTracker,
       getBuilderStatus,
       builderPubkey: fromHex(builderSigner.getPubkeyHex()),
       canRetainAlternate,
@@ -137,5 +150,5 @@ export function createBiddingModules({
     },
     {cutoffBps: config.PAYLOAD_ATTESTATION_DUE_BPS, ...revealOptions}
   );
-  return {ledger, bidStore, bidder, revealer, bidPublisher};
+  return {ledger, bidStore, bidder, revealer, bidPublisher, headTracker};
 }

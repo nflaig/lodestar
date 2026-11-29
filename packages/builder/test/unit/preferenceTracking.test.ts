@@ -13,6 +13,7 @@ import {Builder, BuilderOptions} from "../../src/builder.js";
 import {BlockObserver} from "../../src/services/blockObserver.js";
 import {BuilderSigner} from "../../src/services/builderSigner.js";
 import {BuilderStatusTracker} from "../../src/services/builderStatusTracker.js";
+import {HeadTracker} from "../../src/services/headTracker.js";
 import {PayloadStore} from "../../src/services/payloadStore.js";
 import {ProposerPreferencesCache} from "../../src/services/proposerPreferencesCache.js";
 import {ProposerPreferencesRecovery} from "../../src/services/proposerPreferencesRecovery.js";
@@ -40,6 +41,7 @@ describe("Builder preference tracking", () => {
     const builderStatusTracker = new BuilderStatusTracker(api, logger, 1, null);
     const blockObserver = new BlockObserver(config, logger, api);
     const proposerPreferencesTracker = new ProposerPreferencesTracker();
+    const headTracker = new HeadTracker();
     const payloadStore = new PayloadStore();
     const payloadSource = getPayloadSourceStub();
     const opts: BuilderOptions = {
@@ -88,6 +90,7 @@ describe("Builder preference tracking", () => {
         clock,
         builderSigner,
         proposerPreferencesTracker,
+        headTracker,
         payloadStore,
         payloadSource,
         signal: controller.signal,
@@ -98,6 +101,7 @@ describe("Builder preference tracking", () => {
     expect(api.events.eventstream).toHaveBeenCalledOnce();
     const [{onEvent, signal, topics}] = api.events.eventstream.mock.calls[0];
     expect(topics).toEqual([
+      routes.events.EventType.headV2,
       routes.events.EventType.block,
       routes.events.EventType.proposerPreferences,
       routes.events.EventType.payloadAttributes,

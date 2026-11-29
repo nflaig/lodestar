@@ -13,7 +13,12 @@ export {
   serializePayloadAttributes,
 } from "./execution/engine/types.js";
 // Export execution engine to make it usable by builder
-export {ExecutionPayloadStatus, initializeExecutionEngine} from "./execution/index.js";
+export {
+  ExecutionEngineError,
+  ExecutionEngineErrorCode,
+  ExecutionPayloadStatus,
+  initializeExecutionEngine,
+} from "./execution/index.js";
 // Export metrics utilities to de-duplicate validator metrics
 export {
   type HttpMetricsServer,

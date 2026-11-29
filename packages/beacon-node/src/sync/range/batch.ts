@@ -431,6 +431,19 @@ export class Batch {
   }
 
   /**
+   * How many failed processing/execution attempts each peer took part in, peer-attributable or not
+   */
+  getTriedPeerCounts(): Map<PeerIdStr, number> {
+    const counts = new Map<PeerIdStr, number>();
+    for (const attempt of [...this.failedProcessingAttempts, ...this.executionErrorAttempts]) {
+      for (const peer of attempt.peers) {
+        counts.set(peer, (counts.get(peer) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }
+
+  /**
    * True only if the peer has already returned a successful response for the current request.
    * A by_range success may update `this.requests` to parent_payload, and the same peer is then
    * still eligible for the newly discovered parent payload data.
@@ -631,6 +644,26 @@ export class Batch {
       blocks: this.state.blocks,
       payloadEnvelopes: this.state.payloadEnvelopes,
     };
+  }
+
+  /**
+   * Downloading -> AwaitingDownload
+   *
+   * The batch may hold an evicted invalid block, drop every downloaded block and request the whole batch again
+   */
+  downloadingInvalidBlock(peer: PeerIdStr): void {
+    if (this.state.status !== BatchStatus.Downloading) {
+      throw new BatchError(this.wrongStatusErrorType(BatchStatus.Downloading));
+    }
+
+    this.failedDownloadAttempts.push(peer);
+    if (this.failedDownloadAttempts.length > MAX_BATCH_DOWNLOAD_ATTEMPTS) {
+      throw new BatchError(this.errorType({code: BatchErrorCode.MAX_DOWNLOAD_ATTEMPTS}));
+    }
+
+    this.successfulDownloads.clear();
+    this.state = {status: BatchStatus.AwaitingDownload, blocks: [], payloadEnvelopes: null};
+    this.resetRequests();
   }
 
   /**

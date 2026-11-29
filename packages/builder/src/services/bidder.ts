@@ -22,6 +22,7 @@ import {BidStore} from "./bidStore.js";
 import {MAX_BID_REVISIONS_PER_SLOT} from "./commitmentLimits.js";
 import {createExecutionPayloadBid} from "./executionPayloadBid.js";
 import {GossipStage, getMinGossipBidValue, validateGossipStages} from "./gossipStages.js";
+import {HeadTracker} from "./headTracker.js";
 import {PayloadSourceNotReady, isOfferEligible} from "./offerEligibility.js";
 import {isOrderOfferAllowed, parseOrderMetadata} from "./orderMetadata.js";
 import {type PayloadBuildJob, PayloadOrchestrator} from "./payloadOrchestrator.js";
@@ -161,6 +162,7 @@ export type BidderModules = {
   bidPublisher: BidPublisher;
   bidStore: BidStore;
   proposerPreferencesTracker: ProposerPreferencesTracker;
+  headTracker: HeadTracker;
   proposerDutiesTracker?: ProposerDutiesTracker;
   /** Alternates may only enter an idle durable writer; primary offers retain its full capacity. */
   canRetainAlternate?: () => boolean;
@@ -2047,6 +2049,12 @@ export class Bidder {
       return null;
     }
 
+    if (this.modules.headTracker.isHeadOptimistic()) {
+      logger.warn("Beacon node head is optimistic, not bidding", logCtx);
+      metrics?.bids.total.inc({result: BidResult.optimisticHead});
+      return null;
+    }
+
     const {status, balance} = identity.getBuilderStatus();
     if (status !== "active" || balance === undefined) {
       logger.warn("Builder is not active, not bidding", {...logCtx, status});
@@ -2167,6 +2175,10 @@ export class Bidder {
 
   /** A reorg can change the dependent root within an epoch. Active builds already coalesce repeated attributes. */
   private async getDependentRoot(data: gloas.SSEPayloadAttributes, signal: AbortSignal): Promise<RootHex> {
+    const trackedRoot = this.modules.headTracker.getDependentRoot(toRootHex(data.parentBlockRoot), data.proposalSlot);
+    // Alternate authorization additionally needs actual proposer duties and its
+    // generation update, not just the dependent root carried by a head event.
+    if (trackedRoot !== null && !this.opts.alternateBranches) return trackedRoot;
     const epoch = computeEpochAtSlot(data.proposalSlot);
     const response = await this.modules.api.validator.getProposerDutiesV2({epoch}, {signal});
     signal.throwIfAborted();
