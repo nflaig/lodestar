@@ -2076,7 +2076,13 @@ export class Bidder {
       Math.max(balance - MIN_DEPOSIT_AMOUNT - unsettledGwei, 0),
       alternateAdmission?.coverableGwei ?? Number.POSITIVE_INFINITY
     );
-    const payloadValueGwei = Number(payload.executionPayloadValue / GWEI_TO_WEI);
+    // Ceiling conversion can spend less than one gwei above payload revenue.
+    // Apply the bid policy afterwards so its limits still govern the signed bid.
+    const roundedPayloadValue = (payload.executionPayloadValue + GWEI_TO_WEI - 1n) / GWEI_TO_WEI;
+    if (payload.executionPayloadValue < 0n || roundedPayloadValue > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw Error("PAYLOAD_VALUE_OUT_OF_RANGE");
+    }
+    const payloadValueGwei = Number(roundedPayloadValue);
     const value = this.modules.policy.computeValue({slot, payloadValueGwei, coverableGwei});
     if (value === null) {
       logger.info("Bid policy declined to bid", {...logCtx, payloadValueGwei, coverableGwei, unsettledGwei});
@@ -2159,6 +2165,13 @@ export class Bidder {
         builderIndex,
         value: prettyGweiToEth(value),
         payloadValue: prettyGweiToEth(payloadValueGwei),
+        payloadValueWei: payload.executionPayloadValue.toString(),
+        payloadRoundingWei: (roundedPayloadValue * GWEI_TO_WEI - payload.executionPayloadValue).toString(),
+        bidValueGwei: value,
+        bidOverpayWei:
+          BigInt(value) * GWEI_TO_WEI > payload.executionPayloadValue
+            ? (BigInt(value) * GWEI_TO_WEI - payload.executionPayloadValue).toString()
+            : "0",
         feeRecipient: toHex(feeRecipient),
         gasLimit: payload.executionPayload.gasLimit,
         transactions: payload.executionPayload.transactions.length,

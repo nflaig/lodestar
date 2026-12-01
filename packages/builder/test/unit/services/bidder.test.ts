@@ -7,6 +7,7 @@ import {BuilderStatus, ssz} from "@lodestar/types";
 import {fromHex, toHex, toRootHex} from "@lodestar/utils";
 import {Bidder, type BidderOptions, PayloadAttributesEvent} from "../../../src/services/bidder.js";
 import {BidLedger} from "../../../src/services/bidLedger.js";
+import {ProportionalBidPolicyOpts} from "../../../src/services/bidPolicy.js";
 import {BidPublisher} from "../../../src/services/bidPublisher.js";
 import {BidStore} from "../../../src/services/bidStore.js";
 import {BuilderSigner} from "../../../src/services/builderSigner.js";
@@ -67,7 +68,8 @@ describe("Bidder", () => {
     getBuilderStatus?: () => {status: BuilderStatus | undefined; balance: number | undefined},
     dryRun = false,
     updateOptions?: Pick<BidderOptions, "updateIntervalMs" | "updateCutoffBps" | "maxRevisionsPerSlot">,
-    config = getConfig(ForkName.gloas)
+    config = getConfig(ForkName.gloas),
+    policyOptions?: Partial<ProportionalBidPolicyOpts>
   ): {
     bidder: Bidder;
     ledger: BidLedger;
@@ -90,6 +92,7 @@ describe("Bidder", () => {
       signal: controller.signal,
       index: builderIndex,
       getBuilderStatus,
+      policyOptions,
       dryRun,
       updateOptions,
     });
@@ -115,6 +118,165 @@ describe("Bidder", () => {
     data.payloadAttributes.targetGasLimit = 30_000_000n;
     return {version: ForkName.gloas, data};
   }
+
+  it.each([
+    {valueWei: 0n, expectedGwei: 0, roundingWei: 0n},
+    {valueWei: 1n, expectedGwei: 1, roundingWei: 999_999_999n},
+    {valueWei: 999_999_999n, expectedGwei: 1, roundingWei: 1n},
+    {valueWei: 1_000_000_000n, expectedGwei: 1, roundingWei: 0n},
+    {valueWei: 1_000_000_001n, expectedGwei: 2, roundingWei: 999_999_999n},
+    {valueWei: 1_000_000_000_000_000_001n, expectedGwei: 1_000_000_001, roundingWei: 999_999_999n},
+    {valueWei: 6_329_500_415_070_042n, expectedGwei: 6_329_501, roundingWei: 584_929_958n},
+  ])("rounds $valueWei wei upward once before signing", async ({valueWei, expectedGwei, roundingWei}) => {
+    addProposerPreferences();
+    payloadSource.getPayload.mockResolvedValue({
+      ...mockBuiltPayload({slot, parentHash: parentBlockHash, prevRandao}),
+      fork: ForkName.gloas,
+      executionPayloadValue: valueWei,
+    });
+    const {bidder} = createBidder(undefined, false, undefined, undefined, {shareBps: 10_000});
+    const bidding = bidder.onPayloadAttributes(payloadAttributesEvent());
+    await vi.advanceTimersByTimeAsync(msToDeadline);
+    await bidding;
+    expect(api.beacon.publishExecutionPayloadBid).toHaveBeenCalledOnce();
+    expect(api.beacon.publishExecutionPayloadBid.mock.calls[0][0].signedExecutionPayloadBid.message.value).toBe(
+      expectedGwei
+    );
+    expect(logger.info).toHaveBeenCalledWith(
+      "Published execution payload bid",
+      expect.objectContaining({
+        payloadValueWei: valueWei.toString(),
+        payloadRoundingWei: roundingWei.toString(),
+        bidValueGwei: expectedGwei,
+        bidOverpayWei: roundingWei.toString(),
+      })
+    );
+  });
+
+  it("keeps the configured bid cap after rounding", async () => {
+    addProposerPreferences();
+    payloadSource.getPayload.mockResolvedValue({
+      ...mockBuiltPayload({slot, parentHash: parentBlockHash, prevRandao}),
+      fork: ForkName.gloas,
+      executionPayloadValue: 1_000_000_000_000_000_001n,
+    });
+    const {bidder} = createBidder(undefined, false, undefined, undefined, {
+      shareBps: 10_000,
+      maxValueGwei: 1_000_000_000,
+    });
+    const bidding = bidder.onPayloadAttributes(payloadAttributesEvent());
+    await vi.advanceTimersByTimeAsync(msToDeadline);
+    await bidding;
+    expect(api.beacon.publishExecutionPayloadBid.mock.calls[0][0].signedExecutionPayloadBid.message.value).toBe(
+      1_000_000_000
+    );
+    expect(logger.info).toHaveBeenCalledWith(
+      "Published execution payload bid",
+      expect.objectContaining({payloadRoundingWei: "999999999", bidOverpayWei: "0"})
+    );
+  });
+
+  it("declines when the rounded bid exceeds the coverable balance", async () => {
+    addProposerPreferences();
+    payloadSource.getPayload.mockResolvedValue({
+      ...mockBuiltPayload({slot, parentHash: parentBlockHash, prevRandao}),
+      fork: ForkName.gloas,
+      executionPayloadValue: 1_000_000_000_000_000_001n,
+    });
+    const {bidder} = createBidder(() => ({status: "active", balance: 2_000_000_000}), false, undefined, undefined, {
+      shareBps: 10_000,
+    });
+    const bidding = bidder.onPayloadAttributes(payloadAttributesEvent());
+    await vi.advanceTimersByTimeAsync(msToDeadline);
+    await bidding;
+    expect(api.beacon.publishExecutionPayloadBid).not.toHaveBeenCalled();
+    expect(logger.info).toHaveBeenCalledWith(
+      "Bid policy declined to bid",
+      expect.objectContaining({payloadValueGwei: 1_000_000_001, coverableGwei: 1_000_000_000})
+    );
+  });
+
+  it.each([-1n, BigInt(Number.MAX_SAFE_INTEGER) * 1_000_000_000n + 1n])(
+    "does not sign an out-of-range payload value %s",
+    async (valueWei) => {
+      addProposerPreferences();
+      payloadSource.getPayload.mockResolvedValue({
+        ...mockBuiltPayload({slot, parentHash: parentBlockHash, prevRandao}),
+        fork: ForkName.gloas,
+        executionPayloadValue: valueWei,
+      });
+      const {bidder} = createBidder(undefined, false, undefined, undefined, {shareBps: 10_000});
+      const bidding = bidder.onPayloadAttributes(payloadAttributesEvent());
+      await vi.advanceTimersByTimeAsync(msToDeadline);
+      await bidding;
+      expect(api.beacon.publishExecutionPayloadBid).not.toHaveBeenCalled();
+      expect(logger.error).toHaveBeenCalledWith(
+        "Failed to bid",
+        expect.any(Object),
+        expect.objectContaining({message: "PAYLOAD_VALUE_OUT_OF_RANGE"})
+      );
+    }
+  );
+
+  it("reserves unsettled payments before covering the rounded bid", async () => {
+    addProposerPreferences();
+    payloadSource.getPayload.mockResolvedValue({
+      ...mockBuiltPayload({slot, parentHash: parentBlockHash, prevRandao}),
+      fork: ForkName.gloas,
+      executionPayloadValue: 1_000_000_000_000_000_001n,
+    });
+    const {bidder, ledger} = createBidder(
+      () => ({status: "active", balance: 3_000_000_000}),
+      false,
+      undefined,
+      undefined,
+      {
+        shareBps: 10_000,
+      }
+    );
+    const previousBid = {
+      slot: slot - 1,
+      parentBlockHash: toRootHex(parentBlockHash),
+      parentBlockRoot: toRootHex(parentBlockRoot),
+      blockHash: toRootHex(Buffer.alloc(32, 9)),
+      signedBidRoot: toRootHex(Buffer.alloc(32, 10)),
+      valueGwei: 1_000_000_000,
+    };
+    ledger.recordBid(previousBid);
+    ledger.recordWin(previousBid, toRootHex(Buffer.alloc(32, 11)));
+    const bidding = bidder.onPayloadAttributes(payloadAttributesEvent());
+    await vi.advanceTimersByTimeAsync(msToDeadline);
+    await bidding;
+    expect(api.beacon.publishExecutionPayloadBid).not.toHaveBeenCalled();
+    expect(logger.info).toHaveBeenCalledWith(
+      "Bid policy declined to bid",
+      expect.objectContaining({
+        payloadValueGwei: 1_000_000_001,
+        coverableGwei: 1_000_000_000,
+        unsettledGwei: 1_000_000_000,
+      })
+    );
+  });
+
+  it("reports no overpayment when the configured share covers rounding", async () => {
+    addProposerPreferences();
+    payloadSource.getPayload.mockResolvedValue({
+      ...mockBuiltPayload({slot, parentHash: parentBlockHash, prevRandao}),
+      fork: ForkName.gloas,
+      executionPayloadValue: 1_000_000_000_000_000_001n,
+    });
+    const {bidder} = createBidder(undefined, false, undefined, undefined, {shareBps: 5_000});
+    const bidding = bidder.onPayloadAttributes(payloadAttributesEvent());
+    await vi.advanceTimersByTimeAsync(msToDeadline);
+    await bidding;
+    expect(api.beacon.publishExecutionPayloadBid.mock.calls[0][0].signedExecutionPayloadBid.message.value).toBe(
+      500_000_000
+    );
+    expect(logger.info).toHaveBeenCalledWith(
+      "Published execution payload bid",
+      expect.objectContaining({payloadRoundingWei: "999999999", bidValueGwei: 500_000_000, bidOverpayWei: "0"})
+    );
+  });
 
   it("uses the preceding slot duration when the proposal fork changes slot length", async () => {
     const config = getConfig(ForkName.gloas);
