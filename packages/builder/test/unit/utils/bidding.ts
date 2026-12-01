@@ -6,7 +6,7 @@ import {BuilderIndex, BuilderStatus} from "@lodestar/types";
 import {Logger, fromHex} from "@lodestar/utils";
 import {Bidder, type BidderOptions} from "../../../src/services/bidder.js";
 import {BidLedger} from "../../../src/services/bidLedger.js";
-import {ProportionalBidPolicy} from "../../../src/services/bidPolicy.js";
+import {ProportionalBidPolicy, type ProportionalBidPolicyOpts} from "../../../src/services/bidPolicy.js";
 import {BidPublisher} from "../../../src/services/bidPublisher.js";
 import {BidSelector} from "../../../src/services/bidSelector.js";
 import {BidStore} from "../../../src/services/bidStore.js";
@@ -57,6 +57,7 @@ export function createBiddingModules({
   signal,
   index = 1,
   getBuilderStatus = () => ({status: "active", balance: 10_000_000_000}),
+  policyOptions,
   revealOptions,
   dryRun,
   updateOptions,
@@ -75,6 +76,7 @@ export function createBiddingModules({
   signal: AbortSignal;
   index?: BuilderIndex;
   getBuilderStatus?: () => {status: BuilderStatus | undefined; balance: number | undefined};
+  policyOptions?: Partial<ProportionalBidPolicyOpts>;
   revealOptions?: Partial<RevealerOptions>;
   dryRun?: boolean;
   gossipStages?: GossipStage[];
@@ -108,7 +110,7 @@ export function createBiddingModules({
       ),
       payloadStore,
       ledger,
-      policy: new ProportionalBidPolicy(biddingOptions),
+      policy: new ProportionalBidPolicy({...biddingOptions, ...policyOptions}),
       bidPublisher,
       bidStore,
       proposerPreferencesTracker,
