@@ -36,6 +36,56 @@ function setup() {
 }
 
 describe("AsyncCommitmentJournal", () => {
+  it("preserves ordered cell proofs on the worker wire and refuses malformed lengths before packing", async () => {
+    const {thread, journal, bid, stored} = setup();
+    const proofs = Array.from({length: 256}, (_, i) => new Uint8Array(80).fill(i).subarray(16, 64));
+    stored.payload.blobsBundle = {
+      blobs: [new Uint8Array(131072), new Uint8Array(131072)],
+      commitments: [new Uint8Array(48), new Uint8Array(48)],
+      proofs,
+    };
+    const retained = journal.retain(bid, stored);
+    const {operation} = structuredClone(thread.sent[0]);
+    if (operation.kind !== "retain") throw Error("Expected retained payload");
+    const bytes = operation.stored.payload.blobsBundle.proofs;
+    expect(bytes.byteLength).toBe(256 * 48);
+    expect(ssz.gloas.BlobsBundle.fields.proofs.deserialize(bytes)).toEqual(proofs);
+    expect(stored.payload.blobsBundle.proofs).toBe(proofs);
+    thread.finish();
+    await retained;
+    proofs[128] = new Uint8Array(47);
+    proofs[129] = new Uint8Array(49);
+    await expect(journal.retain(bid, stored)).rejects.toThrow("COMMITMENT_BLOB_SHAPE");
+    expect(thread.sent).toHaveLength(1);
+    await journal.close();
+  });
+
+  it("attributes queue, worker and nested sync timings to the right offer without acknowledging it early", async () => {
+    const {thread, journal, bid, stored} = setup();
+    const first = journal.retainMeasured(bid, stored);
+    const second = journal.retainMeasured(bid, stored);
+    expect(thread.sent).toHaveLength(1);
+    thread.emit("message", {id: thread.sent[0].id, workerMs: 21, syncMs: 12});
+    expect(thread.sent).toHaveLength(2);
+    thread.emit("message", {id: thread.sent[1].id, workerMs: 11, syncMs: 4});
+    expect(await first).toEqual({
+      queueMs: expect.any(Number),
+      dispatchMs: expect.any(Number),
+      workerMs: 21,
+      syncMs: 12,
+    });
+    expect(await second).toEqual({
+      queueMs: expect.any(Number),
+      dispatchMs: expect.any(Number),
+      workerMs: 11,
+      syncMs: 4,
+    });
+    const failed = journal.retainMeasured(bid, stored);
+    thread.finish("COMMITMENT_JOURNAL_FAILED");
+    await expect(failed).rejects.toThrow("COMMITMENT_JOURNAL_FAILED");
+    await journal.close();
+  });
+
   it.each(["Uint8Array", "Buffer"])(
     "preserves %s-backed transactions across the structured-clone worker boundary",
     async (kind) => {
@@ -109,6 +159,7 @@ describe("AsyncCommitmentJournal", () => {
         ...stored,
         payload: {
           ...stored.payload,
+          blobsBundle: {...stored.payload.blobsBundle, proofs: new Uint8Array(0)},
           executionPayload: {
             ...stored.payload.executionPayload,
             transactions: stored.payload.executionPayload.transactions.bytes,

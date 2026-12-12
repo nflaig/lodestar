@@ -10,6 +10,7 @@ import {
   AsyncCommitmentJournal,
   type JournalReply,
   type JournalRequest,
+  restoreJournalPayload,
 } from "../../../src/services/asyncCommitmentJournal.js";
 import {BidLedger} from "../../../src/services/bidLedger.js";
 import {BidStore} from "../../../src/services/bidStore.js";
@@ -42,19 +43,7 @@ class Thread extends EventEmitter {
     try {
       const operation = request.operation;
       if (operation.kind === "retain") {
-        const stored = operation.stored;
-        reply.reference = this.journal.retain(operation.bid, {
-          ...stored,
-          payload: {
-            ...stored.payload,
-            executionPayload: {
-              ...stored.payload.executionPayload,
-              transactions: ssz.gloas.ExecutionPayload.fields.transactions.deserialize(
-                stored.payload.executionPayload.transactions
-              ),
-            },
-          },
-        });
+        reply.reference = this.journal.retain(operation.bid, restoreJournalPayload(operation.stored));
       }
       if (operation.kind === "retainReference") this.journal.retainReference(operation.bid, operation.reference);
       if (operation.kind === "prune") this.journal.prune(operation.slot);
