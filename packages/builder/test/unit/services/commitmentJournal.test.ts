@@ -517,6 +517,71 @@ describe("CommitmentJournal", () => {
     expect(recover(secondary.directory).count).toBe(0);
   });
 
+  function withBlobs(value: number) {
+    const item = revision(value);
+    const bundle = {
+      blobs: [1, 2, 3].map((n) => new Uint8Array(131072).fill(n)),
+      commitments: [1, 2, 3].map((n) => new Uint8Array(48).fill(n)),
+      proofs: Array.from({length: 384}, (_, i) => new Uint8Array(48).fill(i)),
+    };
+    item.stored.payload.blobsBundle = bundle;
+    item.signed.message.blobKzgCommitments = bundle.commitments;
+    return item;
+  }
+
+  it("syncs each distinct sidecar, fences the batch before payload, then fences payload before bid", () => {
+    const {directory, journal} = setup();
+    const events: string[] = [];
+    const sync = fs.fsyncSync;
+    const rename = fs.renameSync;
+    vi.spyOn(fs, "fsyncSync").mockImplementation((fd) => {
+      events.push(fs.fstatSync(fd).isDirectory() ? "dir" : "file");
+      sync(fd);
+    });
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      events.push(path.basename(String(to)).split("-")[0]);
+      rename(from, to);
+    });
+    const first = withBlobs(1);
+    journal.retain(first.signed, first.stored);
+    const publication = ["file", "payload", "dir", "file", "bid", "dir"];
+    expect(events).toEqual(["file", "blob", "file", "blob", "file", "blob", "dir", ...publication]);
+    events.length = 0;
+    const second = withBlobs(2);
+    journal.retain(second.signed, second.stored);
+    expect(events).toEqual(publication);
+    vi.restoreAllMocks();
+    expect(recover(directory).count).toBe(2);
+  });
+
+  it("fences an incomplete batch before reuse and recovers after a malformed final blob", () => {
+    const {directory, journal} = setup();
+    const invalid = withBlobs(1);
+    invalid.stored.payload.blobsBundle.blobs[2] = new Uint8Array(1);
+    const sync = vi.spyOn(fs, "fsyncSync");
+    expect(() => journal.retain(invalid.signed, invalid.stored)).toThrow("COMMITMENT_BLOB_SHAPE");
+    expect(sync).toHaveBeenCalledTimes(3);
+    expect(recover(directory).count).toBe(0);
+    const valid = withBlobs(1);
+    journal.retain(valid.signed, valid.stored);
+    expect(recover(directory).count).toBe(1);
+  });
+
+  it("fails closed if the sidecar directory barrier fails before payload publication", () => {
+    const {directory, journal} = setup();
+    const item = withBlobs(1);
+    const sync = fs.fsyncSync;
+    vi.spyOn(fs, "fsyncSync").mockImplementation((fd) => {
+      if (fs.fstatSync(fd).isDirectory()) throw Error("sidecar barrier");
+      sync(fd);
+    });
+    expect(() => journal.retain(item.signed, item.stored)).toThrow("sidecar barrier");
+    vi.restoreAllMocks();
+    expect(fs.readdirSync(directory).some((n) => /^(payload|bid)-/.test(n))).toBe(false);
+    expect(() => journal.retain(item.signed, item.stored)).toThrow("COMMITMENT_JOURNAL_FAILED");
+    expect(recover(directory).count).toBe(0);
+  });
+
   it("deduplicates sidecars across revisions, preserves repeated order and prunes by slot", () => {
     const {directory, journal} = setup();
     const first = revision(1);

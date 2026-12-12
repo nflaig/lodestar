@@ -15,7 +15,8 @@ export type JournalOperation =
   | {kind: "prune"; slot: number}
   | {kind: "exposure"; orderId: string; admittedAtUnixMs: number};
 type JournalStoredPayload = Omit<StoredPayload, "payload"> & {
-  payload: Omit<BuiltPayload, "executionPayload"> & {
+  payload: Omit<BuiltPayload, "executionPayload" | "blobsBundle"> & {
+    blobsBundle: Omit<BuiltPayload["blobsBundle"], "proofs"> & {proofs: Uint8Array};
     executionPayload: Omit<BuiltPayload["executionPayload"], "transactions"> & {transactions: Uint8Array};
   };
 };
@@ -25,12 +26,33 @@ export type JournalRequest = {
     | Exclude<JournalOperation, {kind: "retain"}>
     | {kind: "retain"; bid: gloas.SignedExecutionPayloadBid; stored: JournalStoredPayload};
 };
+/** Restore both canonical lists after structured clone. Worker and
+ * deterministic in-process journal tests use the same decoder. */
+export function restoreJournalPayload(stored: JournalStoredPayload): StoredPayload {
+  const {payload} = stored;
+  return {
+    ...stored,
+    payload: {
+      ...payload,
+      blobsBundle: {
+        ...payload.blobsBundle,
+        proofs: ssz.gloas.BlobsBundle.fields.proofs.deserialize(payload.blobsBundle.proofs),
+      },
+      executionPayload: {
+        ...payload.executionPayload,
+        transactions: ssz.gloas.ExecutionPayload.fields.transactions.deserialize(payload.executionPayload.transactions),
+      },
+    },
+  };
+}
 export type JournalReply = {
   id: number;
   error?: string;
   reference?: DurablePayload;
   exposure?: JournalExposure;
   coverageLost?: boolean;
+  workerMs?: number;
+  syncMs?: number;
 };
 export type JournalWorkerData = {directory: string; identity: JournalIdentity; sharedPayloadDirectory?: string};
 export type JournalThread = {
@@ -47,12 +69,14 @@ const MAX_PENDING_OPERATIONS = 16;
 const OPERATION_TIMEOUT = 10_000;
 const STARTUP_TIMEOUT = 30_000;
 
+type RetentionTiming = {queueMs?: number; dispatchMs?: number; workerMs?: number; syncMs?: number};
 type Pending = {
   id: number;
   operation: JournalOperation;
   bytes: number;
   result: ReturnType<typeof defer<JournalExposure | undefined>>;
   timedOut?: boolean;
+  measurement?: {enqueued: number; timing: RetentionTiming};
 };
 
 /** One worker owns journal mutation. Only one request is cloned into it at a
@@ -98,12 +122,34 @@ export class AsyncCommitmentJournal {
   }
 
   retain(bid: gloas.SignedExecutionPayloadBid, stored: StoredPayload): Promise<void> {
+    return this.enqueueRetention(bid, stored);
+  }
+
+  /** Durations belong to one offer. Worker time includes sync, and may
+   * overlap the end of dispatch on the publishing thread. */
+  async retainMeasured(bid: gloas.SignedExecutionPayloadBid, stored: StoredPayload): Promise<RetentionTiming> {
+    const timing: RetentionTiming = {};
+    await this.enqueueRetention(bid, stored, timing);
+    return timing;
+  }
+
+  private enqueueRetention(
+    bid: gloas.SignedExecutionPayloadBid,
+    stored: StoredPayload,
+    timing?: RetentionTiming
+  ): Promise<void> {
+    // Fixed-size SSZ vectors must be checked before packing. A short proof
+    // must never be padded into a valid-looking record by serialization.
+    for (const proof of stored.payload.blobsBundle.proofs) {
+      if (proof?.length !== ssz.deneb.KZGProof.fixedSize)
+        return Promise.reject(new CommitmentJournalError("COMMITMENT_BLOB_SHAPE", false));
+    }
     const bytes =
       ssz.gloas.ExecutionPayload.value_serializedSize(stored.payload.executionPayload) +
       ssz.gloas.ExecutionRequests.value_serializedSize(stored.payload.executionRequests) +
       ssz.gloas.BlobsBundle.value_serializedSize(stored.payload.blobsBundle) +
       4096;
-    return this.enqueue({kind: "retain", bid, stored}, bytes) as Promise<void>;
+    return this.enqueue({kind: "retain", bid, stored}, bytes, timing) as Promise<void>;
   }
 
   canRetainAlternate(): boolean {
@@ -184,7 +230,11 @@ export class AsyncCommitmentJournal {
     await this.closed.promise;
   }
 
-  private enqueue(operation: JournalOperation, bytes: number): Promise<JournalExposure | undefined> {
+  private enqueue(
+    operation: JournalOperation,
+    bytes: number,
+    timing?: RetentionTiming
+  ): Promise<JournalExposure | undefined> {
     if (this.failure) return Promise.reject(new CommitmentJournalError(this.failure.message, false));
     if (this.closing) return Promise.reject(new CommitmentJournalError("COMMITMENT_WORKER_CLOSED", false));
     const exposurePending =
@@ -198,7 +248,8 @@ export class AsyncCommitmentJournal {
         (this.pendingOffers >= MAX_PENDING_OFFERS || this.pendingBytes + bytes > MAX_PENDING_BYTES))
     )
       return Promise.reject(new CommitmentJournalError("COMMITMENT_WORKER_CAPACITY", false));
-    const pending = {id: this.nextId++, operation, bytes, result: defer<JournalExposure | undefined>()};
+    const pending: Pending = {id: this.nextId++, operation, bytes, result: defer<JournalExposure | undefined>()};
+    if (timing) pending.measurement = {enqueued: performance.now(), timing};
     this.pendingBytes += bytes;
     if (operation.kind === "retain" || operation.kind === "retainReference") this.pendingOffers++;
     if (operation.kind === "reveal") this.queue.unshift(pending);
@@ -214,7 +265,9 @@ export class AsyncCommitmentJournal {
       if (this.closing) void this.stop();
       return;
     }
-    const {id, operation} = this.active;
+    const {id, operation, measurement} = this.active;
+    const dispatch = measurement ? performance.now() : 0;
+    if (measurement) measurement.timing.queueMs = dispatch - measurement.enqueued;
     this.timer = setTimeout(() => {
       if (this.closing) this.fail(Error("COMMITMENT_WORKER_CLOSE_TIMEOUT"));
       else if (this.active) {
@@ -231,12 +284,16 @@ export class AsyncCommitmentJournal {
       let message: JournalRequest["operation"];
       if (operation.kind === "retain") {
         const transactionBytes = operation.stored.payload.executionPayload.transactions.bytes;
+        const bundle = operation.stored.payload.blobsBundle;
         message = {
           ...operation,
           stored: {
             ...operation.stored,
             payload: {
               ...operation.stored.payload,
+              // One SSZ list replaces 128 structured-clone objects per blob.
+              // Keep the original retained views untouched for reveal.
+              blobsBundle: {...bundle, proofs: ssz.gloas.BlobsBundle.fields.proofs.serialize(bundle.proofs)},
               executionPayload: {
                 ...operation.stored.payload.executionPayload,
                 transactions:
@@ -250,6 +307,7 @@ export class AsyncCommitmentJournal {
       } else message = operation;
       // Clone, never transfer: old snapshots must remain available for reveal.
       this.worker.postMessage({id, operation: message} satisfies JournalRequest);
+      if (measurement) measurement.timing.dispatchMs = performance.now() - dispatch;
     } catch (error) {
       this.fail(error instanceof Error ? error : Error(String(error)));
     }
@@ -274,6 +332,10 @@ export class AsyncCommitmentJournal {
       return;
     }
     this.active = undefined;
+    if (pending.measurement) {
+      pending.measurement.timing.workerMs = reply.workerMs;
+      pending.measurement.timing.syncMs = reply.syncMs;
+    }
     this.pendingBytes -= pending.bytes;
     if (pending.operation.kind === "retain" || pending.operation.kind === "retainReference") this.pendingOffers--;
     if (reply.error) {
