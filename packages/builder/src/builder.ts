@@ -517,9 +517,11 @@ export class Builder {
                   const stored = offered;
                   if (!stored) throw Error("COMMITMENT_OFFER_MISSING");
                   const started = performance.now();
-                  await journal.retain(bid, stored);
+                  const timing = await journal.retainMeasured(bid, stored);
                   logger.debug("Persisted builder commitment", {
                     slot: bid.message.slot,
+                    blockHash: stored.blockHash,
+                    ...timing,
                     elapsedMs: performance.now() - started,
                   });
                 }

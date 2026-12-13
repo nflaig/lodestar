@@ -82,6 +82,12 @@ export class CommitmentJournal {
   private revealBytes = 0;
   private revealFiles = 0;
   private failed = false;
+  private syncMs = 0;
+
+  /** Single synchronous owner. Take deltas across one retain operation only. */
+  get cumulativeSyncMs(): number {
+    return this.syncMs;
+  }
   private readonly references = new Map<string, DurablePayload | undefined>();
   private readonly exposure = new Map<
     string,
@@ -202,20 +208,34 @@ export class CommitmentJournal {
       const {blobs, commitments, proofs} = payload.blobsBundle;
       if (blobs.length !== commitments.length || proofs.length !== blobs.length * CELLS_PER_EXT_BLOB)
         throw Error("COMMITMENT_BLOB_SHAPE");
-      const blobRefs = blobs.map((blob, i) => {
-        const cellProofs = proofs.slice(i * CELLS_PER_EXT_BLOB, (i + 1) * CELLS_PER_EXT_BLOB);
-        if (
-          blob.length !== BLOB_BYTES ||
-          commitments[i].length !== COMMITMENT_BYTES ||
-          cellProofs.some((proof) => proof.length !== COMMITMENT_BYTES)
-        )
-          throw Error("COMMITMENT_BLOB_SHAPE");
-        const bytes = Buffer.concat([blob, commitments[i], ...cellProofs]);
-        const hash = `0x${createHash("sha256").update(bytes).digest("hex")}`;
-        const name = `blob-${slot}-${hash}.bin`;
-        if (!this.sizes.has(name)) this.writeBytes(name, bytes, true);
-        return hash;
-      });
+      const blobRefs: RootHex[] = [];
+      let renamed = false;
+      try {
+        for (const [i, blob] of blobs.entries()) {
+          const cellProofs = proofs.slice(i * CELLS_PER_EXT_BLOB, (i + 1) * CELLS_PER_EXT_BLOB);
+          if (
+            blob.length !== BLOB_BYTES ||
+            commitments[i].length !== COMMITMENT_BYTES ||
+            cellProofs.some((proof) => proof.length !== COMMITMENT_BYTES)
+          )
+            throw Error("COMMITMENT_BLOB_SHAPE");
+          // Revisions usually carry the same blobs. Hash the exact ordered
+          // bytes, but only allocate a contiguous sidecar for a new file.
+          const tail = Buffer.concat([commitments[i], ...cellProofs]);
+          const hash: RootHex = `0x${createHash("sha256").update(blob).update(tail).digest("hex")}`;
+          const name = `blob-${slot}-${hash}.bin`;
+          if (!this.sizes.has(name)) {
+            this.writeBytes(name, Buffer.concat([blob, tail]), true, "sidecarBatch");
+            renamed = true;
+          }
+          blobRefs.push(hash);
+        }
+      } finally {
+        // Each sidecar has its own file sync. Fence all the renames before
+        // the first payload write, even on a partial batch that could be
+        // reused by another revision. Never publish after an uncertain sync.
+        if (renamed) this.syncRenames();
+      }
       const record: PayloadRecord = {
         ...(orderMetadata === undefined ? {} : {orderMetadata}),
         slot,
@@ -385,15 +405,7 @@ export class CommitmentJournal {
           }
         }
       } finally {
-        if (linked) {
-          try {
-            syncDirectory(this.directory);
-          } catch (error) {
-            this.failed = true;
-            // biome-ignore lint/correctness/noUnsafeFinally: An uncertain barrier must override a source error to forbid snapshot fallback.
-            throw error;
-          }
-        }
+        if (linked) this.syncRenames();
       }
     }
     this.retainBid(signedBid, orderMetadata);
@@ -723,7 +735,23 @@ export class CommitmentJournal {
     this.writeBytes(name, Buffer.from(text), sharePayload);
   }
 
-  private writeBytes(name: string, data: Uint8Array, sharePayload = false): void {
+  private syncRenames(): void {
+    try {
+      const start = performance.now();
+      syncDirectory(this.directory);
+      this.syncMs += performance.now() - start;
+    } catch (error) {
+      this.failed = true;
+      throw error;
+    }
+  }
+
+  private writeBytes(
+    name: string,
+    data: Uint8Array,
+    sharePayload = false,
+    barrier: "immediate" | "sidecarBatch" = "immediate"
+  ): void {
     if (this.failed) throw Error("COMMITMENT_JOURNAL_FAILED");
     const bytes = data.byteLength;
     this.assertCapacity(name, bytes);
@@ -762,7 +790,9 @@ export class CommitmentJournal {
         const fd = fs.openSync(temporary, "wx", 0o600);
         try {
           fs.writeFileSync(fd, data);
+          const start = performance.now();
           fs.fsyncSync(fd);
+          this.syncMs += performance.now() - start;
         } finally {
           fs.closeSync(fd);
         }
@@ -770,7 +800,7 @@ export class CommitmentJournal {
       fs.renameSync(temporary, filename);
       // Source files are immutable and already synced before a stage can borrow them. This identity's
       // durable hard link owns its reveal lifetime independently of source pruning or restart order.
-      syncDirectory(this.directory);
+      if (barrier === "immediate") this.syncRenames();
       this.sizes.set(name, bytes);
       this.bytes += bytes;
       if (name.startsWith("reveal-")) {
