@@ -1776,6 +1776,29 @@ describe("SessionPayloadSource", () => {
       expect(source.getResources()).toMatchObject({preparing: 0, releasing: 0, uncertain: 0});
     });
 
+    it.each([
+      "NativeAttributesUnavailable",
+      "NativeHostQueueFull",
+      "SessionCapacity",
+      "SessionResetting",
+      "SessionCancelled",
+      "BuildDeadline",
+    ])("reports %s without logging private error data or retaining a ticket", async (reason) => {
+      const {source, fetch, request, warn} = setup(false, true);
+      // The wire response can include data beyond the fields the client types expose.
+      const rpcError = {code: -32000, message: reason, data: {privatePayload: "secret"}};
+      const error = new ErrorJsonRpcResponse({jsonrpc: "2.0", id: 1, error: rpcError}, "zbuilder_beginReservedV1");
+      fetch.mockResolvedValueOnce(reservation()).mockRejectedValueOnce(error).mockResolvedValueOnce(released);
+      await expect(source.prepare(request, signal)).rejects.toBe(error);
+      await source.reconcileResources(signal);
+      expect(source.getResources()).toMatchObject({preparing: 0, releasing: 0, uncertain: 0});
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        "Constructor begin rejected",
+        expect.objectContaining({reason, method: "zbuilder_beginReservedV1", cleanupPending: true})
+      );
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("secret");
+    });
+
     it("keeps rejection diagnostics sanitized and cleanup intact if the logger throws", async () => {
       const {source, fetch, request, warn} = setup(false, true);
       const response = {
