@@ -1785,10 +1785,9 @@ describe("SessionPayloadSource", () => {
       "BuildDeadline",
     ])("reports %s without logging private error data or retaining a ticket", async (reason) => {
       const {source, fetch, request, warn} = setup(false, true);
-      const error = new ErrorJsonRpcResponse(
-        {jsonrpc: "2.0", id: 1, error: {code: -32000, message: reason, data: {privatePayload: "secret"}}},
-        "zbuilder_beginReservedV1"
-      );
+      // The wire response can include data beyond the fields the client types expose.
+      const rpcError = {code: -32000, message: reason, data: {privatePayload: "secret"}};
+      const error = new ErrorJsonRpcResponse({jsonrpc: "2.0", id: 1, error: rpcError}, "zbuilder_beginReservedV1");
       fetch.mockResolvedValueOnce(reservation()).mockRejectedValueOnce(error).mockResolvedValueOnce(released);
       await expect(source.prepare(request, signal)).rejects.toBe(error);
       await source.reconcileResources(signal);
