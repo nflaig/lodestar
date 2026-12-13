@@ -62,6 +62,12 @@ const BEGIN_RETRY_MAX_MS = 1000;
 const BEGIN_REJECTIONS = [
   "SlotNotArmed",
   "ConstructionHalted",
+  "NativeAttributesUnavailable",
+  "NativeHostQueueFull",
+  "SessionCapacity",
+  "SessionResetting",
+  "SessionCancelled",
+  "BuildDeadline",
   "SessionLimit",
   "AlternateSessionLimit",
   "UnknownSession",
