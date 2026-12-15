@@ -1,5 +1,6 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from "vitest";
 import {createBeaconConfig} from "@lodestar/config";
+import {hoodiChainConfig} from "@lodestar/config/networks";
 import {getConfig} from "@lodestar/config/test-utils";
 import {SecretKey} from "@lodestar/native/blst";
 import {DOMAIN_BEACON_PROPOSER, DOMAIN_BUILDER_REQUEST_AUTH, ForkName} from "@lodestar/params";
@@ -133,6 +134,124 @@ describe("builder api", () => {
     block.signature = secretKey.sign(signingRoot).toBytes();
     return block;
   }
+
+  describe("Commit-Boost delegated requests", () => {
+    const delegate = otherKey.toPublicKey().toBytes();
+    const suffix = delegationSuffix(signAuth({slot, data: delegate}));
+
+    function delegationSuffix(proof: gloas.SignedBuilderRequestAuth): string {
+      return `?delegate=${utils.toHex(proof.message.data)}&signature=${utils.toHex(proof.signature)}`;
+    }
+
+    function delegated(data = authData, extension = suffix, signer = otherKey): gloas.SignedBuilderRequestAuth {
+      return signAuth({slot, data: Buffer.concat([data, Buffer.from(extension)])}, signer);
+    }
+
+    it("accepts Commit-Boost's published Hoodi SSZ vector", async () => {
+      // https://github.com/Commit-Boost/commit-boost-client/blob/v0.12.1-rc1/crates/pbs/src/delegated_auth.rs#L60-L65
+      const pubkey = utils.fromHex(
+        "0x97248533cef0908a5ebe52c3b487471301bf6369010e6167f63dd74feddac2dfb5336a59a331d38eb0e454d6f6fcb1a4"
+      );
+      const requestAuth = ssz.gloas.SignedBuilderRequestAuth.deserialize(
+        utils.fromHex(
+          "0x640000008ea4199facf03095fd750a7979d20e48e51c42d217c89b4a2e452b49303856d62cfa7d1561fbb752551ac3d782d34a510edefab27725f2c2d08679a2f4def459eb5e0e14046c92e55347497166cb05af987138d57ed372ea5b4393345cece9160c00000087d612000000000072656c61792e6578616d706c652e636f6d3f64656c65676174653d3078386235363032636535396662313133656563366136643931373930396234356531303536306536396134636161333834643930303661623466613136313663343838336638396234633733316663633933326661633162336238626638326436267369676e61747572653d3078613138363630313464313465616462616163626630363434616537316236353633613137323236656464323933323837346561333665383838336233323937336334396533373764343035333439343962643536633038613838373764353336303465356161303638326262613030633634323937613033646530363136626537623739383938396335376535326438323262303531363761656531356162353361343037306135613733323336376135393663653734303937353964366661"
+        )
+      );
+      clock.currentSlot = requestAuth.message.slot;
+      api.validator.getProposerDutiesV2.mockResolvedValue(
+        mockApiResponse({
+          data: [{slot: clock.currentSlot, validatorIndex: proposerIndex, pubkey}],
+          meta: {executionOptimistic: false, dependentRoot: "0x00"},
+        })
+      );
+      const hoodi = getBuilderApi(
+        {
+          config: createBeaconConfig(hoodiChainConfig, ZERO_HASH),
+          logger: getMockedLogger(),
+          clock,
+          api,
+          bidStore,
+          proposerDutiesTracker: new ProposerDutiesTracker(api, clock),
+          builderIndex,
+          metrics: null,
+        },
+        {authData: Buffer.from("relay.example.com")}
+      );
+      await expect(
+        hoodi.submitBuilderPreferences({
+          proposerPubkey: pubkey,
+          request: {preferences: {maxExecutionPayment: 1n}, auth: requestAuth},
+        })
+      ).resolves.toEqual({status: 202});
+    });
+
+    it("serves the same retained bid over HTTP and streams and accepts preferences", async () => {
+      const request = bidRequest({requestAuth: delegated()});
+      expect((await builderApi.getExecutionPayloadBid(request)).data).toBe(signedBid);
+      expect((await streamApi.open(request)).current()).toBe(signedBid);
+      await expect(
+        builderApi.submitBuilderPreferences({
+          proposerPubkey,
+          request: {preferences: {maxExecutionPayment: 0n}, auth: request.requestAuth},
+        })
+      ).resolves.toEqual({status: 202});
+    });
+
+    it("preserves arbitrary agreed identity bytes for both direct and delegated requests", async () => {
+      const data = Uint8Array.of(0xff, 0x3f, 0x00, 0x80);
+      const http = createHttpApi({authData: data});
+      expect((await http.getExecutionPayloadBid(bidRequest({requestAuth: signAuth({data, slot})}))).data).toBe(
+        signedBid
+      );
+      expect((await http.getExecutionPayloadBid(bidRequest({requestAuth: delegated(data)}))).data).toBe(signedBid);
+    });
+
+    it.each([
+      {id: "different builder", auth: delegated(Buffer.from("other.example.com")), statusCode: 400},
+      {id: "extra data", auth: delegated(authData, suffix + "&extra=1"), statusCode: 400},
+      {id: "truncated signature", auth: delegated(authData, suffix.slice(0, -2)), statusCode: 400},
+      {id: "non-hex key", auth: delegated(authData, suffix.replace("0x", "0xzz")), statusCode: 400},
+      {id: "repeated delegation", auth: delegated(authData, suffix + suffix), statusCode: 400},
+      {id: "wrong outer signer", auth: delegated(authData, suffix, proposerKey), statusCode: 401},
+      {
+        id: "invalid delegate public key",
+        auth: delegated(authData, delegationSuffix(signAuth({slot, data: new Uint8Array(48)}))),
+        statusCode: 401,
+      },
+      {
+        id: "another slot's authorization",
+        auth: delegated(authData, delegationSuffix(signAuth({slot: slot + 1, data: delegate}))),
+        statusCode: 401,
+      },
+      {
+        id: "another proposer's authorization",
+        auth: delegated(authData, delegationSuffix(signAuth({slot, data: delegate}, otherKey))),
+        statusCode: 401,
+      },
+    ])("rejects $id on all routes", async ({auth, statusCode}) => {
+      const request = bidRequest({requestAuth: auth});
+      await expect(builderApi.getExecutionPayloadBid(request)).rejects.toMatchObject({statusCode});
+      await expect(streamApi.open(request)).rejects.toMatchObject({statusCode});
+      await expect(
+        builderApi.submitBuilderPreferences({proposerPubkey, request: {preferences: {maxExecutionPayment: 1n}, auth}})
+      ).rejects.toMatchObject({statusCode});
+    });
+
+    it("still checks the proposal slot, scheduled proposer and preference expiry", async () => {
+      const request = bidRequest({requestAuth: delegated()});
+      await expect(builderApi.getExecutionPayloadBid({...request, slot: slot + 1})).rejects.toMatchObject({
+        statusCode: 400,
+      });
+      await expect(streamApi.open({...request, proposerPubkey: delegate})).rejects.toMatchObject({statusCode: 400});
+      clock.currentSlot++;
+      await expect(
+        builderApi.submitBuilderPreferences({
+          proposerPubkey,
+          request: {preferences: {maxExecutionPayment: 0n}, auth: request.requestAuth},
+        })
+      ).rejects.toMatchObject({statusCode: 400});
+    });
+  });
 
   describe("HTTP return reserve", () => {
     beforeEach(() => {

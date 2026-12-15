@@ -239,25 +239,53 @@ export function bidResponseBudgets(
   };
 }
 
+/**
+ * Commit-Boost appends a single delegation to the agreed, possibly binary, builder identity.
+ * Parse only the suffix. The delegate signs the original bytes, including the identity.
+ */
+function parseRequestDelegation(
+  data: Uint8Array,
+  identity: Uint8Array
+): {pubkey: BLSPubkey; signature: Uint8Array} | null {
+  if (byteArrayEquals(data, identity)) return null;
+
+  if (identity.length > 0 && byteArrayEquals(data.subarray(0, identity.length), identity)) {
+    // latin1 preserves each byte, including non-ASCII input, for the exact wire-format check.
+    const suffix = Buffer.from(data.subarray(identity.length)).toString("latin1");
+    const match = /^\?delegate=0x([0-9a-fA-F]{96})&signature=0x([0-9a-fA-F]{192})$/.exec(suffix);
+    if (match) return {pubkey: Buffer.from(match[1], "hex"), signature: Buffer.from(match[2], "hex")};
+  }
+  throw new ApiError(
+    400,
+    "Invalid SignedBuilderRequestAuth: auth.message.data does not match the value agreed with this builder"
+  );
+}
+
 export async function assertValidRequestAuth(
   {config, proposerDutiesTracker}: BuilderApiModules,
   opts: BuilderApiOptions,
   auth: gloas.SignedBuilderRequestAuth,
   proposerPubkey: BLSPubkey
 ): Promise<void> {
-  if (!byteArrayEquals(auth.message.data, opts.authData)) {
-    throw new ApiError(
-      400,
-      "Invalid SignedBuilderRequestAuth: auth.message.data does not match the value agreed with this builder"
-    );
-  }
+  const delegation = parseRequestDelegation(auth.message.data, opts.authData);
   const proposer = await proposerDutiesTracker.getProposer(auth.message.slot);
   if (proposer === null || !byteArrayEquals(proposer.pubkey, proposerPubkey)) {
     throw new ApiError(400, `Invalid request: proposer_pubkey is not the proposer of slot ${auth.message.slot}`);
   }
   const domain = computeDomain(DOMAIN_BUILDER_REQUEST_AUTH, config.GENESIS_FORK_VERSION, ZERO_HASH);
+  if (delegation) {
+    // The slot proposer authorizes the raw delegate pubkey for this slot on this network.
+    const delegationRoot = computeSigningRoot(
+      ssz.gloas.BuilderRequestAuth,
+      {slot: auth.message.slot, data: delegation.pubkey},
+      domain
+    );
+    if (!isValidSignature(proposerPubkey, delegationRoot, delegation.signature)) {
+      throw new ApiError(401, "Invalid SignedBuilderRequestAuth: delegation signature verification failed");
+    }
+  }
   const signingRoot = computeSigningRoot(ssz.gloas.BuilderRequestAuth, auth.message, domain);
-  if (!isValidSignature(proposerPubkey, signingRoot, auth.signature)) {
+  if (!isValidSignature(delegation?.pubkey ?? proposerPubkey, signingRoot, auth.signature)) {
     throw new ApiError(401, "Invalid SignedBuilderRequestAuth: signature verification failed");
   }
 }
