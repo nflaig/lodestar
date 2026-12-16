@@ -85,10 +85,11 @@ describe("builder api", () => {
     );
   }
 
-  function createHttpApi(options: Partial<BuilderApiOptions> = {}): BuilderApi {
+  function createHttpApi(options: Partial<BuilderApiOptions> = {}, updateCutoffBps?: number): BuilderApi {
     return getBuilderApi(
       {
         config,
+        updateCutoffBps,
         logger: getMockedLogger(),
         clock,
         api,
@@ -634,6 +635,75 @@ describe("builder api", () => {
         bidStore.add(revision);
         return revision;
       }
+
+      it.each([
+        {offset: 408, timeout: 1000, margin: 50, cutoff: 1000, wait: 742},
+        {offset: 692, timeout: 1000, margin: 50, cutoff: 1000, wait: 458},
+        {offset: 692, timeout: 200, margin: 50, cutoff: 1000, wait: 150},
+        {offset: 700, timeout: 1000, margin: 30, cutoff: 800, wait: 230},
+        {offset: -100, timeout: 2000, margin: 50, cutoff: 0, wait: 50},
+        {offset: 1150, timeout: 1000, margin: 50, cutoff: 1000, wait: 0},
+        {offset: 1350, timeout: 1000, margin: 50, cutoff: 1000, wait: 0},
+        {offset: 692, timeout: 1000, margin: 50, cutoff: undefined, wait: 950},
+      ])(
+        "bounds the HTTP wait for offset $offset ms, timeout $timeout ms and cutoff $cutoff",
+        async ({offset, timeout, margin, cutoff, wait}) => {
+          vi.spyOn(clock, "msToSlot").mockReturnValue(-offset);
+          const api = createHttpApi({httpResponseMarginMs: margin}, cutoff);
+          const resolved = vi.fn();
+          const pending = api
+            .getExecutionPayloadBid(bidRequest({dateMilliseconds: Date.now(), timeoutMs: timeout}))
+            .then(resolved);
+          if (wait > 0) {
+            await vi.advanceTimersByTimeAsync(wait - 1);
+            expect(resolved).not.toHaveBeenCalled();
+          }
+          await vi.advanceTimersByTimeAsync(wait > 0 ? 1 : 0);
+          expect(resolved).toHaveBeenCalledExactlyOnceWith({data: signedBid, meta: {version: ForkName.gloas}});
+          await pending;
+        }
+      );
+
+      it("offers a replacement before session teardown and rechecks its permission at send time", async () => {
+        vi.spyOn(clock, "msToSlot").mockReturnValue(-600);
+        const lease = {generation: "0x0", ready: true, validUntil: 600, validUntilUnixMs: Date.now() + 600};
+        bidStore.add(signedBid, {generation: "0x0", lease});
+        let guard: (() => boolean) | undefined;
+        const pending = createHttpApi({}, 1000).getExecutionPayloadBid(
+          bidRequest({dateMilliseconds: Date.now(), timeoutMs: 1000}),
+          {
+            setResponseGuard: (value) => {
+              guard = value;
+            },
+          }
+        );
+        await vi.advanceTimersByTimeAsync(500);
+        lease.generation = "0x1";
+        const replacement = structuredClone(signedBid);
+        replacement.message.blockHash = Buffer.alloc(32, 99);
+        replacement.message.value = 4;
+        bidStore.add(replacement, {generation: "0x1", lease});
+        await vi.advanceTimersByTimeAsync(50);
+        expect((await pending).data).toBe(replacement);
+        expect(guard?.()).toBe(true);
+        lease.ready = false;
+        expect(guard?.()).toBe(false);
+        expect(bidStore.has(signedBid)).toBe(true);
+      });
+
+      it("never revives a cancelled generation or substitutes a different parent near cutoff", async () => {
+        vi.spyOn(clock, "msToSlot").mockReturnValue(-1100);
+        const lease = {generation: "0x0", ready: true, validUntil: 100, validUntilUnixMs: Date.now() + 100};
+        bidStore.add(signedBid, {generation: "0x0", lease});
+        const pending = createHttpApi({}, 1000).getExecutionPayloadBid(
+          bidRequest({dateMilliseconds: Date.now(), timeoutMs: 1000})
+        );
+        await vi.advanceTimersByTimeAsync(30);
+        lease.generation = "0x1";
+        bidStore.add({...signedBid, message: {...signedBid.message, parentBlockRoot: Buffer.alloc(32, 33)}});
+        await vi.advanceTimersByTimeAsync(20);
+        expect((await pending).status).toBe(204);
+      });
 
       it("uses the remaining request budget and returns the best bid at response time", async () => {
         const resolved = vi.fn();

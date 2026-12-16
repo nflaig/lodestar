@@ -53,6 +53,8 @@ export type BuilderApiModules = {
   clock: IClock;
   api: ApiClient;
   bidStore: BidStore;
+  /** End of session polling, in basis points of the proposal slot. Absent for one-shot builds. */
+  updateCutoffBps?: number;
   proposerDutiesTracker: ProposerDutiesTracker;
   builderIndex: BuilderIndex;
   metrics: Metrics | null;
@@ -67,6 +69,7 @@ export function getBuilderApi(modules: BuilderApiModules, opts: BuilderApiOption
   const returnReserveCapMs = opts.httpReturnReserveCapMs ?? Infinity;
   logger.info("HTTP bid response timing", {
     responseMarginMs,
+    updateCutoffBps: modules.updateCutoffBps,
     returnReserveCapMs: opts.httpReturnReserveCapMs ?? "request age",
   });
   let waitingBidRequests = 0;
@@ -86,11 +89,18 @@ export function getBuilderApi(modules: BuilderApiModules, opts: BuilderApiOption
       // Request age includes connection setup, queues and clock offset, not just network transit.
       // Keep the proposer's deadline anchor. An optional return cap is an operator assumption,
       // not a measured return path. Future timestamps disable waiting because of clock skew.
-      // Use the slot end to bound long waits: a revision can finish retention after construction stops.
-      const waitBudget = bidResponseBudgets(clock, config, slot, transitMs, timeoutMs, {
+      // Session teardown can revoke every offer at once. Wake before polling ends,
+      // then select and recheck the newest eligible bid normally, even on late requests.
+      const requestWaitMs = bidResponseBudgets(clock, config, slot, transitMs, timeoutMs, {
         returnReserveCapMs,
         responseMarginMs,
       }).waitMs;
+      let waitBudget = requestWaitMs;
+      if (modules.updateCutoffBps !== undefined && requestWaitMs > 0) {
+        const cutoffMs = config.getSlotComponentDurationMs(config.getForkName(slot), modules.updateCutoffBps);
+        const sessionWaitMs = clock.msToSlot(slot) + cutoffMs - responseMarginMs;
+        waitBudget = Math.max(0, Math.min(requestWaitMs, sessionWaitMs));
+      }
       if (requestAuth.message.slot !== slot) {
         throw new ApiError(
           400,
@@ -128,6 +138,7 @@ export function getBuilderApi(modules: BuilderApiModules, opts: BuilderApiOption
         returnReserveMs: Math.max(0, Math.min(transitMs, returnReserveCapMs)),
         responseMarginMs,
         waitBudgetMs: Math.round(waitBudget),
+        sessionWaitSavedMs: Math.round(requestWaitMs - waitBudget),
         bidWaitMs: Math.round(performance.now() - waitStarted),
         responseReadyOverrunMs: Math.max(0, Math.round(performance.now() - started - waitBudget)),
         waitCapacityExceeded,

@@ -371,6 +371,10 @@ export class Builder {
 
     const builderApiModules = {
       config,
+      updateCutoffBps:
+        opts.payloadSource.supportsUpdates && (opts.bidding.updateIntervalMs ?? 0) > 0
+          ? (opts.bidding.updateCutoffBps ?? 1000)
+          : undefined,
       logger,
       clock,
       api,

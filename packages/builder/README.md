@@ -487,6 +487,14 @@ VM snapshot rollback and clock restoration are outside the lease assumptions.
 
 ## HTTP bid response timing
 
+With session updates enabled, the HTTP handler also reserves the response margin
+before the end of polling (`--bidding.updateCutoffBps`). Match that setting to
+the constructor's session lifetime. With a 12 s slot, 1000 bps and a 50 ms margin,
+the handler stops waiting at +1150 ms or earlier if the client deadline requires
+it. Later requests authenticate and check eligibility immediately. A bid must
+still pass the final send guard. The `sessionWaitSavedMs` field measures the
+reduction in planned wait. WebSocket streams keep their own deadline.
+
 HTTP bid requests keep the proposer's `Date-Milliseconds` as the timeout anchor.
 The default wait reserves the request age for the reply and another 50 ms for
 scheduling and serialization. Request age includes connection setup, queues and
