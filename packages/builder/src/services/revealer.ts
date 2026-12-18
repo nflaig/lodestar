@@ -1,6 +1,6 @@
 import {ApiError} from "@lodestar/api";
 import {ChainForkConfig} from "@lodestar/config";
-import {BUILDER_INDEX_SELF_BUILD} from "@lodestar/params";
+import {BUILDER_INDEX_SELF_BUILD, isForkPostGloas} from "@lodestar/params";
 import {IClock} from "@lodestar/state-transition";
 import {BuilderIndex} from "@lodestar/types";
 import {Logger, TimeoutError, isFetchError, prettyGweiToEth, retry, sleep, toRootHex} from "@lodestar/utils";
@@ -83,7 +83,10 @@ export class Revealer {
 
     const {blockHash} = selection.bid;
     const logCtx = {slot, blockRoot, blockHash, builderIndex: this.modules.builderIndex};
-    logger.info("Execution payload bid selected", {...logCtx, value: prettyGweiToEth(selection.bid.valueGwei)});
+    logger.info("Execution payload bid selected", {
+      ...logCtx,
+      value: prettyGweiToEth(observed.signedBid.message.value),
+    });
 
     const storedPayload = payloadStore.get(blockHash);
     if (storedPayload === null) {
@@ -106,11 +109,16 @@ export class Revealer {
       return;
     }
 
+    const fork = config.getForkName(slot);
+    if (!isForkPostGloas(fork)) {
+      throw Error(`Not a post-gloas fork slot=${slot} fork=${fork}`);
+    }
     const contents = createExecutionPayloadEnvelopeContents({
       blockRoot,
       builderIndex: this.modules.builderIndex,
       selectedBid: observed.signedBid.message,
       storedPayload,
+      fork,
     });
 
     if (this.opts.adversarialDelayExecutionPayload) {
@@ -127,11 +135,12 @@ export class Revealer {
       const attemptTimeout = Math.min(this.opts.requestTimeout ?? REVEAL_ATTEMPT_TIMEOUT, REVEAL_ATTEMPT_TIMEOUT);
       // No other request can be sent once this one timed out, use the request timeout of the api client
       const isLastAttempt = (): boolean => clock.msFromSlot(slot) + attemptTimeout + REVEAL_RETRY_DELAY > cutoffMs;
+      let lastError: Error | undefined;
       const publish = (attempt: number): ReturnType<EnvelopePublisher["publish"]> => {
-        // The retry timer may run late. An in-flight reveal can finish after the
-        // cutoff, but no subsequent attempt may start then.
+        // The retry timer may run late, a reveal in flight can finish after the cutoff but no further attempt
+        // may start then
         if (attempt > 1 && clock.msFromSlot(slot) > cutoffMs) {
-          throw new TimeoutError("Reveal retry cutoff passed");
+          throw new TimeoutError(`Reveal retry cutoff passed, lastError=${lastError?.message}`);
         }
         return envelopePublisher.publish(contents, this.modules.signal, isLastAttempt() ? undefined : attemptTimeout);
       };
@@ -142,6 +151,7 @@ export class Revealer {
         shouldRetry: (error) =>
           isRetryableRevealError(error) && clock.msFromSlot(slot) + REVEAL_RETRY_DELAY <= cutoffMs,
         onRetry: (error, attempt) => {
+          lastError = error;
           logger.debug("Retrying execution payload reveal", {
             ...logCtx,
             attempt,

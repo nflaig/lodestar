@@ -33,7 +33,7 @@ deployments use tested commits. See [the fork maintenance guide](docs/builder-fo
 
 - :gear: [NodeJS](https://nodejs.org/) (LTS)
 - :toolbox: [pnpm](https://pnpm.io/)
-- :zap: [Zig](https://ziglang.org/download/) 0.16.0
+- :zap: [Zig](https://ziglang.org/download/) 0.17.1
 
 ###### Developer Quickstart:
 

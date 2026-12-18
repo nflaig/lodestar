@@ -3,7 +3,7 @@ import {ApiClient, routes} from "@lodestar/api";
 import {ChainForkConfig, assertEqualParams, createBeaconConfig} from "@lodestar/config";
 import {ForkName, SLOTS_PER_EPOCH} from "@lodestar/params";
 import {Clock, ClockOptions, IClock} from "@lodestar/state-transition";
-import {BuilderIndex, ExecutionAddress, Slot} from "@lodestar/types";
+import {BuilderIndex, Epoch, ExecutionAddress, Slot} from "@lodestar/types";
 import {Logger, fromHex, isErrorAborted, toHex, toRootHex} from "@lodestar/utils";
 import {BuilderBidStreamApi, getBuilderBidStreamApi} from "./api/bidStream.js";
 import {BuilderApi, BuilderApiOptions, getBuilderApi} from "./api/impl.js";
@@ -43,9 +43,6 @@ import {ProposerPreferencesCache} from "./services/proposerPreferencesCache.js";
 import {ProposerPreferencesRecovery, ProposerPreferencesSource} from "./services/proposerPreferencesRecovery.js";
 import {ProposerPreferencesTracker} from "./services/proposerPreferencesTracker.js";
 import {Revealer, RevealerOptions} from "./services/revealer.js";
-
-// Payments of won bids are reflected in the builder balance after this many slots
-const PAYMENT_SETTLEMENT_SLOTS = 3 * SLOTS_PER_EPOCH;
 
 export type BuilderModules = {
   opts: BuilderOptions;
@@ -133,6 +130,8 @@ export class Builder {
   private readonly proposerPreferencesRecovery: ProposerPreferencesRecovery;
   private readonly blockObserver: BlockObserver;
   private readonly builderStatusTracker: BuilderStatusTracker;
+  private builderStatusPolling = false;
+  private builderStatusStale = false;
   private readonly controller: AbortController;
   private readonly clock: IClock;
   private readonly index: BuilderIndex;
@@ -203,14 +202,17 @@ export class Builder {
     this.blockObserver.runOnBlock((block) => this.revealer.onBlock(block));
     for (const identity of gossipIdentities) {
       this.blockObserver.runOnBlock((block) => identity.revealer.onBlock(block));
-      this.clock.runEveryEpoch((epoch) => identity.builderStatusTracker.poll(epoch));
     }
     this.clock.runEverySlot(async (slot) => this.onSlot(slot));
-    this.clock.runEveryEpoch((epoch) => this.builderStatusTracker.poll(epoch));
+    this.builderStatusStale = [
+      builderStatusTracker,
+      ...gossipIdentities.map((identity) => identity.builderStatusTracker),
+    ].some((tracker) => tracker.getStatus().balance === undefined);
+    this.clock.runEveryEpoch((epoch) => this.pollBuilderStatus(epoch));
     this.clock.start(this.controller.signal);
     this.subscribeToEvents(opts.api);
     if (journal) void this.recoverHead(opts.api);
-    void this.proposerPreferencesRecovery.refresh(this.clock.getCurrentSlot());
+    void this.refreshPreferences(this.clock.getCurrentSlot());
 
     this.logger.info("Builder client initialized", {
       index: this.index,
@@ -295,13 +297,9 @@ export class Builder {
       logger,
       index,
       opts.metrics,
-      {status: identity.status, balance: identity.builder.balance},
+      assumed ? {status: identity.status, balance: identity.builder.balance} : undefined,
       assumed !== undefined ? builderSigner.getPubkeyHex() : undefined
     );
-    // A builder resolved ahead of the fork is not known to the beacon node yet
-    if (clock.getCurrentEpoch() >= config.GLOAS_FORK_EPOCH) {
-      await builderStatusTracker.poll(clock.getCurrentEpoch());
-    }
     const blockObserver = new BlockObserver(config, logger, api);
     const proposerPreferencesTracker = new ProposerPreferencesTracker();
     const headTracker = new HeadTracker();
@@ -402,7 +400,7 @@ export class Builder {
           logger,
           identity.index,
           null,
-          {status: identity.status, balance: identity.builder.balance},
+          assumedGossip ? {status: identity.status, balance: identity.builder.balance} : undefined,
           assumedGossip !== undefined ? signer.getPubkeyHex() : undefined
         );
         const extraLedger = new BidLedger();
@@ -430,7 +428,7 @@ export class Builder {
           builderIndex: identity.index,
           ledger: extraLedger,
           bidStore: extraBidStore,
-          getBuilderStatus: () => statusTracker.getStatus(),
+          getBuilderStatus: () => statusTracker.getBiddingStatus(),
           bidPublisher: new BidPublisher({
             api,
             config,
@@ -537,7 +535,7 @@ export class Builder {
           proposerDutiesTracker: builderApiModules.proposerDutiesTracker,
           canRetainAlternate: () => journal?.canRetainAlternate() === true,
           builderPubkey: fromHex(builderSigner.getPubkeyHex()),
-          getBuilderStatus: () => builderStatusTracker.getStatus(),
+          getBuilderStatus: () => builderStatusTracker.getBiddingStatus(),
           builderIndex: index,
           executionFeeRecipient: opts.executionFeeRecipient,
           metrics: opts.metrics,
@@ -546,6 +544,9 @@ export class Builder {
         opts.bidding
       );
 
+      if (clock.getCurrentEpoch() >= config.GLOAS_FORK_EPOCH) {
+        await Builder.refreshBalances(clock.getCurrentEpoch(), builderStatusTracker, ledger, gossipIdentities);
+      }
       return new Builder({
         preferencesCache,
         gossipIdentities,
@@ -574,17 +575,66 @@ export class Builder {
     }
   }
 
+  /** Only release a journal's liabilities when this identity has a matching on-chain balance
+   * and payment snapshot. A failed poll for one identity must not disable the others. */
+  private static async refreshBalances(
+    epoch: Epoch,
+    primary: BuilderStatusTracker,
+    ledger: BidLedger,
+    identities: Builder["gossipIdentities"]
+  ): Promise<boolean> {
+    const snapshot = await primary.fetchPaymentSnapshot();
+    if (!snapshot) return false;
+    const accounts = [
+      {tracker: primary, ledger},
+      ...identities.map(({builderStatusTracker, stage}) => ({tracker: builderStatusTracker, ledger: stage.ledger})),
+    ];
+    const results = await Promise.all(
+      accounts.map(async ({tracker, ledger}) => {
+        const polled = await tracker.poll(epoch, snapshot);
+        if (polled) ledger.settlePaymentsBefore(snapshot.slot + 1);
+        return polled;
+      })
+    );
+    return results.every(Boolean);
+  }
+
+  private async pollBuilderStatus(epoch: Epoch): Promise<void> {
+    if (this.builderStatusPolling || epoch * SLOTS_PER_EPOCH < this.firstBuildSlot) return;
+    this.builderStatusPolling = true;
+    try {
+      this.builderStatusStale = !(await Builder.refreshBalances(
+        epoch,
+        this.builderStatusTracker,
+        this.ledger,
+        this.gossipIdentities
+      ));
+    } finally {
+      this.builderStatusPolling = false;
+    }
+  }
+
+  private async refreshPreferences(slot: Slot): Promise<void> {
+    try {
+      await this.proposerPreferencesRecovery.refresh(slot);
+      await this.bidder.onProposerPreferences();
+    } catch (error) {
+      if (!isErrorAborted(error)) this.logger.error("Failed to refresh proposer preferences", {slot}, error as Error);
+    }
+  }
+
   private async onSlot(slot: number): Promise<void> {
     this.payloadStore.prune(slot);
     this.bidStore.prune(slot);
     this.proposerPreferencesTracker.prune(slot);
     this.headTracker.prune(slot);
-    this.ledger.settlePaymentsBefore(slot - PAYMENT_SETTLEMENT_SLOTS);
+    if (this.builderStatusStale && slot % SLOTS_PER_EPOCH !== 0) {
+      void this.pollBuilderStatus(Math.floor(slot / SLOTS_PER_EPOCH));
+    }
     this.ledger.prune(slot);
-    void this.proposerPreferencesRecovery.refresh(slot);
+    void this.refreshPreferences(slot);
     for (const identity of this.gossipIdentities) {
       identity.stage.bidStore.prune(slot);
-      identity.stage.ledger.settlePaymentsBefore(slot - PAYMENT_SETTLEMENT_SLOTS);
       identity.stage.ledger.prune(slot);
     }
     await Promise.all(
@@ -646,7 +696,7 @@ export class Builder {
         },
         onOpen: () => {
           this.headSlotsWithoutPayloadAttributes = 0;
-          void this.proposerPreferencesRecovery.refresh(this.clock.getCurrentSlot());
+          void this.refreshPreferences(this.clock.getCurrentSlot());
         },
         onError: (error) => {
           if (!signal.aborted) this.logger.error("Failed to receive builder event", {topics: topics.join(",")}, error);
@@ -703,7 +753,9 @@ export class Builder {
           }
           break;
         case routes.events.EventType.proposerPreferences:
-          this.proposerPreferencesTracker.onProposerPreferences(event.message.data);
+          if (this.proposerPreferencesTracker.onProposerPreferences(event.message.data)) {
+            await this.bidder.onProposerPreferences(event.message.data.message.proposalSlot);
+          }
           break;
         case routes.events.EventType.payloadAttributes:
           this.headSlotsWithoutPayloadAttributes = 0;

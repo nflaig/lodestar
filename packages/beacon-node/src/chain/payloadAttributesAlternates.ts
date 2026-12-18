@@ -204,7 +204,7 @@ export class PayloadAttributesAlternates {
             ? state.latestExecutionPayloadBid.blockHash
             : state.latestExecutionPayloadBid.parentBlockHash;
           if (toRootHex(hash) !== block.executionPayloadBlockHash) continue;
-          const requests = full ? await this.chain.getParentExecutionRequests(block.slot, root) : null;
+          const requests = full ? await this.chain.getParentExecutionRequests(block.slot, root, slot) : null;
           if (!this.isCurrent(trigger)) return;
           if (full && requests === null) continue;
           const currentVariant = this.chain.forkChoice.getBlockHex(root, block.payloadStatus);

@@ -685,7 +685,7 @@ describe("PrepareNextSlot scheduler", () => {
       expect(chainStub.recomputeForkChoiceHead).toHaveBeenCalledExactlyOnceWith(
         ForkchoiceCaller.prepareEarlyPayloadAttributes
       );
-      expect(chainStub.getParentExecutionRequests).toHaveBeenCalledExactlyOnceWith(clockSlot, headRoot);
+      expect(chainStub.getParentExecutionRequests).toHaveBeenCalledExactlyOnceWith(clockSlot, headRoot, prepareSlot);
       expect(prepareState.withParentPayloadApplied).toHaveBeenCalledExactlyOnceWith(
         ssz.gloas.ExecutionRequests.defaultValue()
       );
@@ -746,7 +746,7 @@ describe("PrepareNextSlot scheduler", () => {
         expect(payloadAttributesSpy).toHaveBeenCalledOnce();
         expect(alternate).not.toHaveBeenCalled();
         expect(finish).toBeDefined();
-        expect(chainStub.getParentExecutionRequests).toHaveBeenCalledExactlyOnceWith(headSlot, headRoot);
+        expect(chainStub.getParentExecutionRequests).toHaveBeenCalledExactlyOnceWith(headSlot, headRoot, prepareSlot);
         finish?.(ssz.gloas.ExecutionRequests.defaultValue());
         await vi.advanceTimersByTimeAsync(20);
         expect(alternate).toHaveBeenCalledOnce();
@@ -881,7 +881,11 @@ describe("PrepareNextSlot scheduler", () => {
           {dontTransferCache: true},
           RegenCaller.prepareEarlyPayloadAttributes
         );
-        expect(chainStub.getParentExecutionRequests).toHaveBeenCalledExactlyOnceWith(clockSlot - 1, headRoot);
+        expect(chainStub.getParentExecutionRequests).toHaveBeenCalledExactlyOnceWith(
+          clockSlot - 1,
+          headRoot,
+          prepareSlot
+        );
         expect(payloadAttributesSpy).toHaveBeenCalledExactlyOnceWith({
           version: ForkName.gloas,
           data: expect.objectContaining({

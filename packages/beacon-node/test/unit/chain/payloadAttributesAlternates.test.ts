@@ -224,8 +224,8 @@ describe("Gloas payload attribute alternatives", () => {
     ]);
     expect(data.map((d) => d.payloadAttributes.withdrawals)).toEqual([[], parentState.payloadExpectedWithdrawals, []]);
     expect(chain.getParentExecutionRequests.mock.calls).toEqual([
-      [head.slot, head.blockRoot],
-      [parent.slot, parent.blockRoot],
+      [head.slot, head.blockRoot, clockSlot + 1],
+      [parent.slot, parent.blockRoot, clockSlot + 1],
     ]);
     expect(applyHead).toHaveBeenCalledExactlyOnceWith(headRequests);
     expect(applyParent).toHaveBeenCalledExactlyOnceWith(parentRequests);
@@ -423,7 +423,7 @@ describe("Gloas payload attribute alternatives", () => {
     request();
     await flush();
     expect(listener).toHaveBeenCalledTimes(3);
-    expect(chain.getParentExecutionRequests).toHaveBeenCalledWith(3, parent.blockRoot);
+    expect(chain.getParentExecutionRequests).toHaveBeenCalledWith(3, parent.blockRoot, clockSlot + 1);
   });
 
   it("does no work with flag off, primary disabled, no subscriber or a non-Gloas fork", async () => {

@@ -196,6 +196,16 @@ export async function builderHandler(args: IBuilderCliArgs & GlobalArgs): Promis
   // Before the keystore is loaded and the builder waits for genesis, the fork and its activation
   validateBiddingArgs(args, config);
 
+  const executionUrl = args["execution.url"];
+  const usesEngine = (!constructorUrl && !transactionsFile) || engineUntilSlot !== undefined;
+  if (usesEngine && (typeof executionUrl !== "string" || !isValidHttpUrl(executionUrl))) {
+    throw new YargsError("--execution.url must be a valid http(s) URL, e.g. http://localhost:8551");
+  }
+  const jwtSecretHex =
+    usesEngine && args["execution.jwtSecret"]
+      ? extractJwtHexSecret(fs.readFileSync(args["execution.jwtSecret"], "utf-8").trim())
+      : undefined;
+
   const keypair = await loadBuilderKeypair(logger, args.keystore, args.keystorePassword, args.builderPubkey);
 
   const gossipIdentities = await loadGossipIdentities(logger, args["bidding.gossipIdentitiesFile"]);
@@ -244,11 +254,6 @@ export async function builderHandler(args: IBuilderCliArgs & GlobalArgs): Promis
   }
 
   const createEngineSource = (): EnginePayloadSource => {
-    // Payload ids are local to the execution client that issued them, fallback urls can't be used
-    if (args["execution.urls"].length !== 1) {
-      throw Error("Exactly one execution client url is required");
-    }
-    const executionUrl = args["execution.urls"][0];
     const engine = initializeExecutionEngine(
       {
         mode: "http",
@@ -256,7 +261,7 @@ export async function builderHandler(args: IBuilderCliArgs & GlobalArgs): Promis
         timeout: args["execution.timeout"],
         retries: args["execution.retries"],
         retryDelay: args["execution.retryDelay"],
-        jwtSecretHex: args.jwtSecret ? extractJwtHexSecret(fs.readFileSync(args.jwtSecret, "utf-8").trim()) : undefined,
+        jwtSecretHex,
         jwtId: args.jwtId,
         version,
         commit,
@@ -498,6 +503,14 @@ function validateBiddingArgs(args: IBuilderCliArgs, config: ChainForkConfig): vo
     if (!Number.isSafeInteger(value) || value <= 0 || value >= maximum) {
       throw new YargsError(`Invalid ${option}=${value}, must be an integer within (0, ${maximum})`);
     }
+  }
+
+  // Nodes ignore bids received before the payload attestation deadline of the slot before the proposal slot
+  const deadlineBps = args["bidding.deadlineBps"];
+  if (deadlineBps < config.PAYLOAD_ATTESTATION_DUE_BPS) {
+    throw new YargsError(
+      `Invalid bidding.deadlineBps=${deadlineBps}, must not be below PAYLOAD_ATTESTATION_DUE_BPS=${config.PAYLOAD_ATTESTATION_DUE_BPS}, earlier bids are ignored on gossip`
+    );
   }
 
   const getPayloadTimeout = args["bidding.getPayloadTimeout"];

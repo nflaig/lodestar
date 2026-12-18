@@ -697,6 +697,36 @@ describe("Bidder", () => {
     expect(payloadSource.release).toHaveBeenCalledOnce();
   });
 
+  it("retries the latest primary once when its preferences arrive after the attributes", async () => {
+    const {bidder} = createBidder();
+    await bidder.onPayloadAttributes(payloadAttributesEvent());
+    const newer = payloadAttributesEvent();
+    newer.data.parentBlockHash = Buffer.alloc(32, 19);
+    await bidder.onPayloadAttributes(newer);
+    await bidder.onProposerPreferences(slot);
+    addProposerPreferences();
+    await bidder.onProposerPreferences(slot + 1);
+    expect(payloadSource.prepare).not.toHaveBeenCalled();
+    const lookups = api.validator.getProposerDutiesV2.mock.calls.length;
+    const ready = Promise.all([bidder.onProposerPreferences(slot), bidder.onProposerPreferences()]);
+    await vi.advanceTimersByTimeAsync(msToDeadline);
+    await ready;
+    expect(api.validator.getProposerDutiesV2).toHaveBeenCalledTimes(lookups);
+    expect(payloadSource.prepare).toHaveBeenCalledOnce();
+    expect(payloadSource.prepare.mock.calls[0][0].forkchoiceState.headBlockHash).toBe(
+      toRootHex(newer.data.parentBlockHash)
+    );
+  });
+
+  it("does not retry after the beacon head reaches the proposal slot", async () => {
+    const {bidder} = createBidder();
+    await bidder.onPayloadAttributes(payloadAttributesEvent());
+    addProposerPreferences();
+    vi.spyOn(headTracker, "getHead").mockReturnValue({slot, state: toRootHex(Buffer.alloc(32))});
+    await bidder.onProposerPreferences();
+    expect(payloadSource.prepare).not.toHaveBeenCalled();
+  });
+
   it("does not build without proposer preferences", async () => {
     const {bidder} = createBidder();
 

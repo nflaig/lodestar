@@ -9,6 +9,9 @@ export function getApiClientStub(): ApiClientStub {
     beacon: {
       getGenesis: vi.fn(),
       getStateBuilders: vi.fn(),
+      getBlockHeader: vi.fn(),
+      getBuilderPendingPayments: vi.fn(),
+      getBuilderPendingWithdrawals: vi.fn(),
       getBlockV2: vi.fn(),
       publishExecutionPayloadBid: vi.fn(),
       publishExecutionPayloadEnvelope: vi.fn(),
