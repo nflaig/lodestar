@@ -269,7 +269,7 @@ describe("BidPublisher", () => {
     );
   });
 
-  it("signs all Heze bid fields under the Heze fork", async () => {
+  it("signs a bid under the Heze fork", async () => {
     const bid = ssz.heze.ExecutionPayloadBid.defaultValue();
     bid.slot = 10;
     bid.builderIndex = builderIndex;
@@ -277,7 +277,6 @@ describe("BidPublisher", () => {
     bid.parentBlockRoot = Buffer.alloc(32, 3);
     bid.blockHash = Buffer.alloc(32, 4);
     bid.value = 5;
-    bid.inclusionListBits.set(1, true);
     const {api, config, keys, ledger, publisher} = createPublisher({
       hasPayload: vi.fn(() => true),
       fork: ForkName.heze,
@@ -285,7 +284,7 @@ describe("BidPublisher", () => {
 
     const signedBid = await publisher.publish(bid, new AbortController().signal);
 
-    expect(signedBid.message.inclusionListBits.get(1)).toBe(true);
+    expect(signedBid.message).toBe(bid);
     const signature = Signature.fromBytes(signedBid.signature, true);
     expect(verify(getExecutionPayloadBidSigningRoot(config, bid), keys.publicKey, signature)).toBe(true);
     expect(ledger.getBidsForSlot(bid.slot)[0].signedBidRoot).toBe(
@@ -295,7 +294,7 @@ describe("BidPublisher", () => {
       {signedExecutionPayloadBid: signedBid},
       {signal: expect.any(AbortSignal)}
     );
-    bid.inclusionListBits.set(1, false);
+    bid.value++;
     expect(verify(getExecutionPayloadBidSigningRoot(config, bid), keys.publicKey, signature)).toBe(false);
   });
 

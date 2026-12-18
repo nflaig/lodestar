@@ -51,17 +51,23 @@ jobs:
             | jq -r .data.finalized.epoch)"
 
           alive() { [ "$(docker inspect -f '{{.State.Running}}' "$BUILDER_CONTAINER" 2>/dev/null)" = "true" ]; }
-          died() { echo "builder $1"; exit 1; }
+          # prints why the container stopped, it is still running if a wait timed out
+          died() {
+            echo "builder $1 ($(docker inspect \
+              -f 'running={{.State.Running}} exit_code={{.State.ExitCode}} oom_killed={{.State.OOMKilled}}' \
+              "$BUILDER_CONTAINER" 2>/dev/null || echo "container not found"))"
+            exit 1
+          }
           export -f alive
 
           # readiness: metrics server up (bounded to ~4 minimal epochs)
-          timeout 240 bash -c "until curl -sf $METRICS_URL >/dev/null; do alive || exit 1; sleep 3; done"
-          alive || died "exited before metrics server came up"
+          timeout 240 bash -c "until curl -sf $METRICS_URL >/dev/null; do alive || exit 1; sleep 3; done" \
+            || died "metrics server did not come up"
 
           # builder reaches active (status gauge is set once per epoch)
           timeout 360 bash -c \
-            "until curl -sf $METRICS_URL | grep -q '^bc_builder_status 1$'; do alive || exit 1; sleep 6; done"
-          alive || died "exited before becoming active"
+            "until curl -sf $METRICS_URL | grep -q '^bc_builder_status 1$'; do alive || exit 1; sleep 6; done" \
+            || died "did not become active"
 
           # soak ~3 epochs
           for _ in $(seq 1 24); do
@@ -81,7 +87,8 @@ jobs:
             echo "error-level lines in builder.log"; exit 1
           fi
 
-          # the builder is the only bidder, it must have won bids and revealed their payloads
+          # the builder is the only bidder and the validators use builderalways, so it must have won bids and revealed their payloads
+          # a win is counted before its reveal is published, scrape again if one is in flight
           metric() { awk -v name="$1" '$1 == name {print $2}' <<< "$METRICS"; }
           for _ in 1 2 3; do
             METRICS="$(curl -sf "$METRICS_URL")"
@@ -102,10 +109,14 @@ jobs:
           # the beacon node of the validators must have requested bids from the builder API
           # and forwarded the signed blocks that selected them
           SERVED="$(metric 'bc_builder_api_bid_requests_total{result="served"}')"
+          REJECTED="$(metric 'bc_builder_api_bid_requests_total{result="rejected"}')"
           SUBMISSIONS="$(metric 'bc_builder_api_block_submissions_total')"
-          echo "api_bids_served=${SERVED:-0} api_block_submissions=${SUBMISSIONS:-0}"
+          echo "api_bids_served=${SERVED:-0} api_bids_rejected=${REJECTED:-0} api_block_submissions=${SUBMISSIONS:-0}"
           if [ "${SERVED:-0}" -lt 1 ] || [ "${SUBMISSIONS:-0}" -lt 1 ]; then
             echo "builder API was not used by the proposers"; exit 1
+          fi
+          if [ "${REJECTED:-0}" -ne 0 ]; then
+            echo "builder API rejected requests of the proposers"; exit 1
           fi
 
           echo "smoke check passed"

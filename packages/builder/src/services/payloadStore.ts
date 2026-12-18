@@ -1,6 +1,6 @@
 import {createHash} from "node:crypto";
 import {CELLS_PER_EXT_BLOB, FIELD_ELEMENTS_PER_BLOB, ForkPostGloas} from "@lodestar/params";
-import {BlobsBundle, ExecutionPayload, Root, RootHex, Slot, gloas, ssz} from "@lodestar/types";
+import {BlobsBundle, ExecutionPayload, ExecutionRequests, Root, RootHex, Slot, ssz} from "@lodestar/types";
 import {LodestarError} from "@lodestar/utils";
 import {MAX_RETAINED_PAYLOADS, PAYLOAD_RETENTION_SLOTS} from "./commitmentLimits.js";
 import type {OfferEligibility} from "./offerEligibility.js";
@@ -12,7 +12,7 @@ export type BuiltPayload = {
   orderMetadata?: OrderMetadata;
   sourceId: string;
   executionPayload: ExecutionPayload<ForkPostGloas>;
-  executionRequests: gloas.ExecutionRequests;
+  executionRequests: ExecutionRequests<ForkPostGloas>;
   blobsBundle: BlobsBundle<ForkPostGloas>;
   /** Value of the payload to the fee recipient in wei, as reported by the execution client */
   executionPayloadValue: bigint;

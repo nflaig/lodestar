@@ -1,7 +1,7 @@
 import type {ApiClient} from "@lodestar/api";
 import type {ChainForkConfig} from "@lodestar/config";
 import {isForkPostGloas} from "@lodestar/params";
-import type {BuilderIndex, RootHex, Slot, gloas, heze} from "@lodestar/types";
+import type {BuilderIndex, RootHex, Slot, gloas} from "@lodestar/types";
 import {sszTypesFor} from "@lodestar/types";
 import {LodestarError, toRootHex} from "@lodestar/utils";
 import type {BidIdentity, BidLedger} from "./bidLedger.js";
@@ -64,18 +64,6 @@ export class BidPublisher {
     return (this.pendingRevisions.get(slot) ?? 0) > 0;
   }
 
-  publish(
-    bid: heze.ExecutionPayloadBid,
-    signal: AbortSignal,
-    eligibility?: OfferEligibility,
-    offered?: StoredPayload
-  ): Promise<heze.SignedExecutionPayloadBid>;
-  publish(
-    bid: gloas.ExecutionPayloadBid,
-    signal: AbortSignal,
-    eligibility?: OfferEligibility,
-    offered?: StoredPayload
-  ): Promise<gloas.SignedExecutionPayloadBid>;
   async publish(
     bid: gloas.ExecutionPayloadBid,
     signal: AbortSignal,

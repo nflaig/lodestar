@@ -22,11 +22,11 @@ export type IBuilderCliArgs = LogArgs & {
   "proposerPreferences.urls"?: string[];
   "proposerPreferences.timeout": number;
 
-  "execution.urls": string[];
+  "execution.url": string;
   "execution.timeout"?: number;
   "execution.retries": number;
   "execution.retryDelay": number;
-  jwtSecret?: string;
+  "execution.jwtSecret"?: string;
   jwtId?: string;
 
   "payload.transactionsFile"?: string;
@@ -153,15 +153,12 @@ export const builderOptions: CliCommandOptions<IBuilderCliArgs> = {
 
   // Execution
 
-  "execution.urls": {
+  "execution.url": {
+    alias: "execution.urls",
     description:
       "Url to the execution client engine API that builds the payloads. The execution client must be kept in sync by a beacon node",
-    default: defaultExecutionEngineHttpOpts.urls.join(","),
-    type: "array",
-    string: true,
-    coerce: (urls: string[]): string[] =>
-      // Parse ["url1,url2"] to ["url1", "url2"]
-      urls.flatMap((item) => item.split(",")),
+    default: defaultExecutionEngineHttpOpts.urls[0],
+    type: "string",
     group: "execution",
   },
 
@@ -182,11 +179,12 @@ export const builderOptions: CliCommandOptions<IBuilderCliArgs> = {
   "execution.retryDelay": {
     description: "Delay time in milliseconds between retries when retrying calls to the execution engine API",
     type: "number",
-    default: defaultExecutionEngineHttpOpts.retryDelay,
+    default: defaultOptions.execution.retryDelay,
     group: "execution",
   },
 
-  jwtSecret: {
+  "execution.jwtSecret": {
+    alias: "jwtSecret",
     description:
       "File path to a shared hex-encoded jwt secret which will be used to generate and bundle HS256 encoded jwt tokens for authentication with the EL client's rpc server hosting engine apis. Secret to be exactly same as the one used by the corresponding EL client.",
     type: "string",

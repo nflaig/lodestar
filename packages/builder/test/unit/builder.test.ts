@@ -24,6 +24,7 @@ import {getApiClientStub, mockApiResponse} from "./utils/apiStub.js";
 import {biddingOptions, createBiddingModules, getPayloadSourceStub} from "./utils/bidding.js";
 import {ClockMock} from "./utils/clock.js";
 import {getMockedLogger} from "./utils/logger.js";
+import {mockGetStateBuildersResponse, mockPendingPayments} from "./utils/mocks.js";
 import {mockBuiltPayload} from "./utils/payload.js";
 
 const {EventType} = routes.events;
@@ -172,7 +173,12 @@ describe("Builder", () => {
     const journal = Object.create(AsyncCommitmentJournal.prototype) as AsyncCommitmentJournal;
     const prune = vi.spyOn(journal, "prune").mockResolvedValue();
     const close = vi.spyOn(journal, "close").mockResolvedValue();
-    const poll = vi.spyOn(status, "poll").mockResolvedValue();
+    const snapshot = {slot: 31, state: toRootHex(Buffer.alloc(32)), pending: new Map<number, number>()};
+    vi.spyOn(modules.builderStatusTracker, "fetchPaymentSnapshot").mockResolvedValue(snapshot);
+    const poll = vi.spyOn(status, "poll").mockResolvedValueOnce(false).mockResolvedValue(true);
+    vi.spyOn(modules.builderStatusTracker, "poll").mockResolvedValue(true);
+    const primarySettle = vi.spyOn(modules.ledger, "settlePaymentsBefore");
+    const secondarySettle = vi.spyOn(stage.ledger, "settlePaymentsBefore");
     modules.gossipIdentities = [{stage, builderStatusTracker: status, revealer: extra.revealer, journal}];
     const primaryReveal = vi.spyOn(modules.revealer, "onBlock").mockRejectedValue(Error("failed primary"));
     const extraReveal = vi.spyOn(extra.revealer, "onBlock").mockResolvedValue();
@@ -194,8 +200,13 @@ describe("Builder", () => {
     expect(primaryReveal).toHaveBeenCalledOnce();
     await clock.tickSlotFns(1, controller.signal);
     expect(prune).toHaveBeenCalledWith(1);
+    await vi.waitFor(() => expect(primarySettle).toHaveBeenCalledWith(29));
+    expect(poll).toHaveBeenCalledWith(0, snapshot);
+    expect(secondarySettle).not.toHaveBeenCalled();
+    await clock.tickSlotFns(2, controller.signal);
+    await vi.waitFor(() => expect(secondarySettle).toHaveBeenCalledWith(29));
     await clock.tickEpochFns(1, controller.signal);
-    expect(poll).toHaveBeenCalledWith(1);
+    expect(poll).toHaveBeenCalledWith(1, snapshot);
     await builder.close();
     expect(close).toHaveBeenCalledOnce();
   });
@@ -222,10 +233,12 @@ describe("Builder", () => {
     ];
     const trackers: BuilderStatusTracker[] = [];
     const poll = BuilderStatusTracker.prototype.poll;
-    const scheduledPoll = vi.spyOn(BuilderStatusTracker.prototype, "poll").mockImplementation(async function (
+    const getStatus = BuilderStatusTracker.prototype.getStatus;
+    const scheduledPoll = vi.spyOn(BuilderStatusTracker.prototype, "getStatus").mockImplementation(function (
       this: BuilderStatusTracker
     ) {
-      trackers.push(this);
+      if (!trackers.includes(this)) trackers.push(this);
+      return getStatus.call(this);
     });
     vi.spyOn(AsyncCommitmentJournal, "start").mockImplementation(async () => {
       const journal = Object.create(AsyncCommitmentJournal.prototype) as AsyncCommitmentJournal;
@@ -286,10 +299,11 @@ describe("Builder", () => {
           meta: {executionOptimistic: false, finalized: false},
         });
       });
-      for (const tracker of trackers) await poll.call(tracker, 1);
+      for (const tracker of trackers)
+        await poll.call(tracker, 1, {slot: 32, state: toRootHex(Buffer.alloc(32)), pending: new Map()});
       expect(api.beacon.getStateBuilders).toHaveBeenCalledTimes(5);
-      expect(trackers[1].getStatus()).toEqual({status: undefined, balance: undefined});
-      for (const i of [0, 2, 3, 4]) expect(trackers[i].getStatus()).toEqual({status: "active", balance: 9_000_000_000});
+      expect(trackers[2].getStatus()).toEqual({status: undefined, balance: undefined});
+      for (const i of [0, 1, 3, 4]) expect(trackers[i].getStatus()).toEqual({status: "active", balance: 9_000_000_000});
       expect(logger.error).toHaveBeenCalledWith("Builder index differs from the assumed one, not bidding", {
         assumed: 2,
         actual: 9,
@@ -306,7 +320,7 @@ describe("Builder", () => {
     const secretKey = SecretKey.fromBytes(Buffer.alloc(32, 2));
     const extra = {secretKey, publicKey: secretKey.toPublicKey()};
     const keypairs = [modules.opts.keypair, extra];
-    vi.spyOn(BuilderStatusTracker.prototype, "poll").mockResolvedValue();
+    vi.spyOn(BuilderStatusTracker.prototype, "poll").mockResolvedValue(true);
     vi.spyOn(AsyncCommitmentJournal, "start").mockImplementation(async () => {
       const journal = Object.create(AsyncCommitmentJournal.prototype) as AsyncCommitmentJournal;
       vi.spyOn(journal, "prune").mockResolvedValue();
@@ -738,7 +752,7 @@ describe("Builder", () => {
     expect(modules.headTracker.getDependentRoot(head.block, SLOTS_PER_EPOCH)).toBe(head.nextEpochDependentRoot);
   });
 
-  it("settles and prunes won bids on slot ticks", async () => {
+  it("keeps local wins until a pinned state poll succeeds, then charges state payments and withdrawals", async () => {
     const signedBid = ssz.gloas.SignedExecutionPayloadBid.defaultValue();
     signedBid.message.slot = 1;
     signedBid.message.parentBlockHash = Buffer.alloc(32, 2);
@@ -759,8 +773,38 @@ describe("Builder", () => {
     await clock.tickSlotFns(bid.slot + 3 * SLOTS_PER_EPOCH, controller.signal);
     expect(modules.ledger.getUnsettledValueGwei(0)).toBe(signedBid.message.value);
 
-    await clock.tickSlotFns(bid.slot + 3 * SLOTS_PER_EPOCH + 1, controller.signal);
-    expect(modules.ledger.getUnsettledValueGwei(0)).toBe(0);
+    const header = ssz.phase0.SignedBeaconBlockHeader.defaultValue();
+    header.message.slot = 96;
+    header.message.stateRoot = Buffer.alloc(32, 99);
+    const stateId = toRootHex(header.message.stateRoot);
+    api.beacon.getBlockHeader.mockResolvedValue(
+      mockApiResponse({
+        data: {header, root: Buffer.alloc(32), canonical: true},
+        meta: {executionOptimistic: false, finalized: false},
+      })
+    );
+    api.beacon.getStateBuilders.mockResolvedValue(mockGetStateBuildersResponse(modules.index, {balance: 100}));
+    mockPendingPayments(api, {
+      payments: [
+        [1, 5],
+        [2, 30],
+        [1, 8],
+      ],
+      withdrawals: [
+        [1, 7],
+        [0, 2],
+      ],
+    });
+    api.beacon.getBuilderPendingWithdrawals.mockRejectedValueOnce(Error("offline"));
+    await clock.tickEpochFns(3, controller.signal);
+    expect(modules.ledger.getUnsettledValueGwei(0)).toBe(5);
+    await clock.tickSlotFns(98, controller.signal);
+    await vi.waitFor(() => expect(modules.ledger.getUnsettledValueGwei(0)).toBe(0));
+    expect(api.beacon.getBuilderPendingPayments).toHaveBeenCalledWith({stateId});
+    expect(api.beacon.getBuilderPendingWithdrawals).toHaveBeenCalledWith({stateId});
+    expect(api.beacon.getStateBuilders).toHaveBeenCalledWith({stateId, builderIds: [modules.index]});
+    expect(modules.builderStatusTracker.getBiddingStatus().balance).toBe(80);
+    await clock.tickSlotFns(99, controller.signal);
     expect(modules.ledger.getBidsForSlot(bid.slot)).toEqual([]);
   });
 

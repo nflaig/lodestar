@@ -2,7 +2,7 @@ import {ApiClient, routes} from "@lodestar/api";
 import {ChainForkConfig} from "@lodestar/config";
 import {ForkName, MIN_DEPOSIT_AMOUNT, isForkPostGloas} from "@lodestar/params";
 import {IClock, computeEpochAtSlot} from "@lodestar/state-transition";
-import {BLSPubkey, BuilderIndex, BuilderStatus, ExecutionAddress, RootHex, gloas, ssz} from "@lodestar/types";
+import {BLSPubkey, BuilderIndex, BuilderStatus, ExecutionAddress, RootHex, Slot, gloas, ssz} from "@lodestar/types";
 import {
   Logger,
   TimeoutError,
@@ -122,6 +122,8 @@ type RetainedAlternate = {
   wake?: () => void;
 };
 
+const MIN_BUILD_TIME = 200;
+
 export type PayloadAttributesEvent = routes.events.EventData[routes.events.EventType.payloadAttributes];
 export type AlternatePayloadAttributesEvent = routes.events.AlternatePayloadAttributesEvent;
 
@@ -180,6 +182,10 @@ export type BidderModules = {
  * while each parent tuple retains one gossip publication allowance.
  */
 export class Bidder {
+  // A later primary supersedes the earlier one even if its preferences arrive first.
+  // Alternates are admitted separately against the live primary.
+  private pendingPrimary?: {event: PayloadAttributesEvent; dependentRoot: RootHex};
+
   private readonly activeBuilds = new Map<string, {slot: number; controller: AbortController}>();
   private primary: PrimaryBuild | undefined;
   private readonly alternateQueue = new Map<string, QueuedAlternate>();
@@ -233,11 +239,40 @@ export class Bidder {
       throw Error("ALTERNATE_BRANCHES_REQUIRE_BOUNDED_SESSION_UPDATES");
   }
 
+  async onProposerPreferences(slot?: Slot): Promise<void> {
+    const pending = this.pendingPrimary;
+    if (!pending) return;
+    const proposalSlot = pending.event.data.proposalSlot;
+    if (!this.canStartBuild(proposalSlot)) {
+      this.pendingPrimary = undefined;
+      return;
+    }
+    if (slot !== undefined && slot !== proposalSlot) return;
+    if (!this.modules.proposerPreferencesTracker.get(proposalSlot, pending.dependentRoot)) return;
+    this.pendingPrimary = undefined;
+    await this.startPrimary(pending.event, pending.dependentRoot);
+  }
+
+  private canStartBuild(slot: Slot): boolean {
+    const {clock, config, headTracker, signal, orchestrator} = this.modules;
+    if (signal.aborted || slot < clock.getCurrentSlot() || (headTracker.getHead()?.slot ?? -1) >= slot) return false;
+    const fork = config.getForkName(slot);
+    const cutoff =
+      (this.opts.updateIntervalMs ?? 0) > 0 && orchestrator.supportsUpdates
+        ? config.getSlotComponentDurationMs(fork, this.opts.updateCutoffBps ?? 1000)
+        : config.getAttestationDueMs(fork);
+    return clock.msToSlot(slot) + cutoff >= MIN_BUILD_TIME;
+  }
+
   async onPayloadAttributes(event: PayloadAttributesEvent): Promise<void> {
     if (event.context !== undefined) {
       if (event.context.role === "alternate") this.onAlternatePayloadAttributes(event);
       return;
     }
+    await this.startPrimary(event);
+  }
+
+  private async startPrimary(event: PayloadAttributesEvent, pendingRoot?: RootHex): Promise<void> {
     const {clock, config, ledger, logger, metrics, orchestrator, proposerPreferencesTracker} = this.modules;
     if (!isForkPostGloas(event.version)) {
       return;
@@ -248,7 +283,7 @@ export class Bidder {
     const parentBlockHash = toRootHex(data.parentBlockHash);
     const logCtx = {slot, parentBlockRoot, parentBlockHash};
 
-    if (slot <= clock.getCurrentSlot()) {
+    if (!this.canStartBuild(slot)) {
       logger.debug("Ignoring payload attributes for past slot", logCtx);
       return;
     }
@@ -263,6 +298,8 @@ export class Bidder {
     }
     // A delayed event must not displace a newer primary or its reserved native worker.
     if (this.primary && this.primary.slot > slot) return;
+    if (this.pendingPrimary && this.pendingPrimary.event.data.proposalSlot > slot) return;
+    this.pendingPrimary = undefined;
     const previousPrimary = this.primary;
     const controller = new AbortController();
     const primary: PrimaryBuild = {id: buildId, slot, data, controller, ready: false};
@@ -309,17 +346,25 @@ export class Bidder {
     const signal = AbortSignal.any([controller.signal, this.modules.signal]);
 
     try {
-      // Heze bids require inclusion list bits which are not tracked yet
+      // Our durable commitment journal and constructor use the Gloas schema.
       if (event.version !== ForkName.gloas) {
         logger.warn("Bidding is not supported for fork", {...logCtx, fork: event.version});
         return;
       }
 
-      this.modules.proposerDutiesTracker?.invalidate(computeEpochAtSlot(slot));
-      const dependentRoot = await this.getDependentRoot(data, signal);
-      signal.throwIfAborted();
+      // A late preference belongs to the branch that produced the attributes. Native alternate
+      // admission also needs fresh duties, so abort the retry if they now describe another branch.
+      let dependentRoot = pendingRoot;
+      if (dependentRoot === undefined || this.opts.alternateBranches) {
+        this.modules.proposerDutiesTracker?.invalidate(computeEpochAtSlot(slot));
+        dependentRoot = await this.getDependentRoot(data, signal);
+        signal.throwIfAborted();
+        if (pendingRoot !== undefined && dependentRoot !== pendingRoot) return;
+      }
       const proposerPreferences = proposerPreferencesTracker.get(slot, dependentRoot);
+      if (!this.canStartBuild(slot)) return;
       if (proposerPreferences === null) {
+        this.pendingPrimary = {event, dependentRoot};
         logger.debug("No proposer preferences known for slot, not bidding", {...logCtx, dependentRoot});
         metrics?.bids.total.inc({result: BidResult.noProposerPreferences});
         return;
@@ -352,7 +397,7 @@ export class Bidder {
             targetGasLimit,
           },
         },
-        getPayloadAt: Date.now() + msToDeadline,
+        getPayloadAt: Date.now() + Math.max(MIN_BUILD_TIME, msToDeadline),
       };
       if (updates) {
         await this.runUpdates(job, data, feeRecipient, signal, primary);

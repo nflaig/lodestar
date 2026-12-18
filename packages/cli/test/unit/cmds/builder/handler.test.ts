@@ -38,6 +38,7 @@ describe("cmds / builder / args handler", () => {
       "bidding.maxRevisionsPerSlot": 256,
       "bidding.deferUnusedGossipStages": builderOptions["bidding.deferUnusedGossipStages"].default,
       beaconNodeUrl: "http://127.0.0.1:9596",
+      "execution.url": "http://127.0.0.1:8551",
       "proposerPreferences.timeout": 1000,
       ...args,
     } as unknown as IBuilderCliArgs & GlobalArgs);
@@ -94,7 +95,24 @@ describe("cmds / builder / args handler", () => {
   });
 
   it("Should reject unscheduled Gloas", async () => {
-    await expect(runBuilderHandler({})).rejects.toThrow("Gloas must be scheduled via GLOAS_FORK_EPOCH");
+    await expect(
+      runBuilderHandler({"params.GLOAS_FORK_EPOCH": "18446744073709551615", "params.GAS_LIMIT_SCHEDULE": []})
+    ).rejects.toThrow("Gloas must be scheduled via GLOAS_FORK_EPOCH");
+  });
+
+  it.each(["", "localhost:8551", "ws://localhost:8551", "http://localhost:8551,http://localhost:8552"])(
+    "rejects an invalid execution.url before opening the keystore: %s",
+    async (url) => {
+      await expect(runBuilderHandler({"params.GLOAS_FORK_EPOCH": "0", "execution.url": url})).rejects.toThrow(
+        "--execution.url must be a valid http(s) URL"
+      );
+    }
+  );
+
+  it("rejects an unreadable Engine JWT before opening the keystore", async () => {
+    await expect(
+      runBuilderHandler({"params.GLOAS_FORK_EPOCH": "0", "execution.jwtSecret": "nonexistent-builder-jwt-file"})
+    ).rejects.toThrow("ENOENT");
   });
 
   it("preserves an invalid Engine parent error in the payload source", async () => {
@@ -130,7 +148,7 @@ describe("cmds / builder / args handler", () => {
       await expect(
         runBuilderHandler({
           "params.GLOAS_FORK_EPOCH": "0",
-          "execution.urls": [`http://127.0.0.1:${address.port}`],
+          "execution.url": `http://127.0.0.1:${address.port}`,
         })
       ).rejects.toThrow("BUILDER_INIT_CAPTURED");
       const source = init.mock.calls[0][0].payloadSource;
@@ -236,7 +254,7 @@ describe("cmds / builder / args handler", () => {
           "builderApi.authData": "0x1234",
           "builderApi.httpReturnReserveCapMs": 60,
           "builderApi.httpResponseMarginMs": 50,
-          "execution.urls": ["http://127.0.0.1:8551"],
+          "execution.url": "http://127.0.0.1:8551",
         })
       ).rejects.toThrow("BUILDER_INIT_CAPTURED");
       expect(init).toHaveBeenCalledExactlyOnceWith(

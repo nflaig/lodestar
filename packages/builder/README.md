@@ -487,6 +487,14 @@ VM snapshot rollback and clock restoration are outside the lease assumptions.
 
 ## HTTP bid response timing
 
+With session updates enabled, the HTTP handler also reserves the response margin
+before the end of polling (`--bidding.updateCutoffBps`). Match that setting to
+the constructor's session lifetime. With a 12 s slot, 1000 bps and a 50 ms margin,
+the handler stops waiting at +1150 ms or earlier if the client deadline requires
+it. Later requests authenticate and check eligibility immediately. A bid must
+still pass the final send guard. The `sessionWaitSavedMs` field measures the
+reduction in planned wait. WebSocket streams keep their own deadline.
+
 HTTP bid requests keep the proposer's `Date-Milliseconds` as the timeout anchor.
 The default wait reserves the request age for the reply and another 50 ms for
 scheduling and serialization. Request age includes connection setup, queues and
@@ -516,7 +524,7 @@ return path where the same cap times out. It does not measure a production path.
 ## Experimental Gloas bid streaming
 
 Enable `--builderApi --builderApi.bidStream` to serve the WebSocket extension used by
-[Commit-Boost v0.12.0-rc1](https://github.com/Commit-Boost/commit-boost-client/releases/tag/v0.12.0-rc1)
+[Commit-Boost v0.12.1-rc1](https://github.com/Commit-Boost/commit-boost-client/releases/tag/v0.12.1-rc1)
 and [Helix PR #670](https://github.com/gattaca-com/helix/pull/670). This is an experimental
 extension, not a replacement for the standard HTTP builder API. The normal POST bid,
 preferences and signed-block routes remain available.
@@ -538,7 +546,15 @@ byte `0x01` (frame version), byte `0x07` (Gloas), then SSZ `SignedExecutionPaylo
 Clients must retain the latest valid message, including a lower replacement after an
 order-generation change.
 
-For Commit-Boost, set `get_header = "stream"` on the existing builder relay entry:
+Direct validator requests continue to use the agreed builder identity. For
+[Commit-Boost delegated requests](https://github.com/Commit-Boost/commit-boost-client/blob/v0.12.1-rc1/docs/docs/get_started/epbs.md#delegate-key),
+the validator authorizes Commit-Boost's delegate public key for a single slot.
+The builder checks that authorization and the delegate signature over the full
+request, including the builder identity. This applies to builder preferences,
+HTTP bids and WebSocket bids. Keep the builder's existing `--builderApi.publicUrl`
+or explicit `--builderApi.authData`. The delegate key belongs to the proposer side.
+
+On Commit-Boost, set `get_header = "stream"` on the existing builder relay entry.
 
 ```toml
 [[relays]]
