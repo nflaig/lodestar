@@ -175,7 +175,10 @@ describe("Builder", () => {
     const close = vi.spyOn(journal, "close").mockResolvedValue();
     const snapshot = {slot: 31, state: toRootHex(Buffer.alloc(32)), pending: new Map<number, number>()};
     vi.spyOn(modules.builderStatusTracker, "fetchPaymentSnapshot").mockResolvedValue(snapshot);
-    const poll = vi.spyOn(status, "poll").mockResolvedValue(true);
+    const poll = vi.spyOn(status, "poll").mockResolvedValueOnce(false).mockResolvedValue(true);
+    vi.spyOn(modules.builderStatusTracker, "poll").mockResolvedValue(true);
+    const primarySettle = vi.spyOn(modules.ledger, "settlePaymentsBefore");
+    const secondarySettle = vi.spyOn(stage.ledger, "settlePaymentsBefore");
     modules.gossipIdentities = [{stage, builderStatusTracker: status, revealer: extra.revealer, journal}];
     const primaryReveal = vi.spyOn(modules.revealer, "onBlock").mockRejectedValue(Error("failed primary"));
     const extraReveal = vi.spyOn(extra.revealer, "onBlock").mockResolvedValue();
@@ -197,7 +200,11 @@ describe("Builder", () => {
     expect(primaryReveal).toHaveBeenCalledOnce();
     await clock.tickSlotFns(1, controller.signal);
     expect(prune).toHaveBeenCalledWith(1);
-    await vi.waitFor(() => expect(poll).toHaveBeenCalledWith(0, snapshot));
+    await vi.waitFor(() => expect(primarySettle).toHaveBeenCalledWith(29));
+    expect(poll).toHaveBeenCalledWith(0, snapshot);
+    expect(secondarySettle).not.toHaveBeenCalled();
+    await clock.tickSlotFns(2, controller.signal);
+    await vi.waitFor(() => expect(secondarySettle).toHaveBeenCalledWith(29));
     await clock.tickEpochFns(1, controller.signal);
     expect(poll).toHaveBeenCalledWith(1, snapshot);
     await builder.close();

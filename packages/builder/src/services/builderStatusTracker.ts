@@ -26,6 +26,7 @@ export class BuilderStatusTracker {
   private status?: BuilderStatus;
   private balanceGwei?: number;
   private pendingPaymentsGwei = 0;
+  private lastBalanceSlot?: Slot;
   private verified = false;
   private mismatch = false;
 
@@ -75,8 +76,21 @@ export class BuilderStatusTracker {
     }
   }
 
+  get disabled(): boolean {
+    return this.mismatch;
+  }
+
   async poll(currentEpoch: Epoch, snapshot: PaymentSnapshot): Promise<boolean> {
     if (this.mismatch) return false;
+    // Never rewind a balance after the corresponding local reservations have been released.
+    if (this.lastBalanceSlot !== undefined && snapshot.slot < this.lastBalanceSlot) {
+      this.logger.warn("Ignoring older builder balance snapshot", {
+        builderIndex: this.index,
+        slot: snapshot.slot,
+        lastSlot: this.lastBalanceSlot,
+      });
+      return false;
+    }
     const builderStatus = await getBuilderStatus(this.api, this.logger, this.pollId, snapshot.state);
     if (builderStatus !== null && builderStatus.index !== this.index) {
       // Bids are signed with the assumed index, every one of them would be invalid: stop bidding and let the
@@ -104,6 +118,7 @@ export class BuilderStatusTracker {
       }
       this.status = builderStatus.status;
       this.balanceGwei = builderStatus.balance;
+      this.lastBalanceSlot = snapshot.slot;
       this.pendingPaymentsGwei = snapshot.pending.get(this.index) ?? 0;
       this.logger.info("Builder status", {
         builderIndex: this.index,

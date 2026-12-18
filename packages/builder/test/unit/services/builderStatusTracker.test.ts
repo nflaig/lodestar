@@ -54,6 +54,15 @@ describe("BuilderStatusTracker", () => {
     expect(api.beacon.getStateBuilders).toHaveBeenCalledWith({stateId: snapshot.state, builderIds: [builderIndex]});
   });
 
+  it("does not rewind the available balance if the beacon node is behind after a restart", async () => {
+    await builderStatusTracker.poll(epoch, snapshot);
+    api.beacon.getStateBuilders.mockResolvedValue(mockGetStateBuildersResponse(builderIndex, {balance: 200}));
+    expect(await builderStatusTracker.poll(epoch + 1, {...snapshot, slot: snapshot.slot - 1})).toBe(false);
+    expect(builderStatusTracker.getBiddingStatus().balance).toBe(1);
+    expect(await builderStatusTracker.poll(epoch + 1, {...snapshot, slot: snapshot.slot + 1})).toBe(true);
+    expect(builderStatusTracker.getBiddingStatus().balance).toBe(200);
+  });
+
   it("updates balance across polls", async () => {
     await builderStatusTracker.poll(epoch, snapshot);
     const {status, balance} = builderStatusTracker.getStatus();

@@ -24,6 +24,7 @@ import {BuilderSigner, Keypair} from "./services/builderSigner.js";
 import {BuilderSigningGuard} from "./services/builderSigningGuard.js";
 import {BuilderStatusTracker} from "./services/builderStatusTracker.js";
 import {CommitmentJournal} from "./services/commitmentJournal.js";
+import {PAYLOAD_RETENTION_SLOTS} from "./services/commitmentLimits.js";
 import {EnvelopePublisher} from "./services/envelopePublisher.js";
 import {
   GossipStage,
@@ -581,7 +582,7 @@ export class Builder {
     epoch: Epoch,
     primary: BuilderStatusTracker,
     ledger: BidLedger,
-    identities: Builder["gossipIdentities"]
+    identities: GossipIdentity[]
   ): Promise<boolean> {
     const snapshot = await primary.fetchPaymentSnapshot();
     if (!snapshot) return false;
@@ -592,8 +593,10 @@ export class Builder {
     const results = await Promise.all(
       accounts.map(async ({tracker, ledger}) => {
         const polled = await tracker.poll(epoch, snapshot);
-        if (polled) ledger.settlePaymentsBefore(snapshot.slot + 1);
-        return polled;
+        // Keep local holds for reorgs inside the reveal window. A recent win may count twice
+        // until the next poll, which is safer than releasing it on a short-lived branch.
+        if (polled) ledger.settlePaymentsBefore(snapshot.slot - PAYLOAD_RETENTION_SLOTS);
+        return polled || tracker.disabled;
       })
     );
     return results.every(Boolean);
@@ -609,6 +612,9 @@ export class Builder {
         this.ledger,
         this.gossipIdentities
       ));
+    } catch (error) {
+      this.builderStatusStale = true;
+      if (!isErrorAborted(error)) this.logger.error("Failed to refresh builder balances", {epoch}, error as Error);
     } finally {
       this.builderStatusPolling = false;
     }
