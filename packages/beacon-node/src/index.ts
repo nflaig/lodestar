@@ -8,8 +8,10 @@ export {DbCPStateDatastore} from "./chain/stateCache/datastore/db.js";
 export {FileCPStateDatastore} from "./chain/stateCache/datastore/file.js";
 export {BeaconDb, type IBeaconDb} from "./db/index.js";
 export {ErrorJsonRpcResponse, JsonRpcHttpClient} from "./execution/engine/jsonRpcHttpClient.js";
+export {BuiltPayloadGloas} from "./execution/engine/sszTypes.js";
 export {
   type EngineApiRpcReturnTypes,
+  deserializeExecutionRequestsFromBytes,
   parseExecutionPayload,
   serializePayloadAttributes,
 } from "./execution/engine/types.js";

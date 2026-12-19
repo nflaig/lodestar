@@ -32,6 +32,7 @@ export type IBuilderCliArgs = LogArgs & {
   "payload.transactionsFile"?: string;
   "payload.testingUrl"?: string;
   "payload.constructorUrl"?: string;
+  "payload.constructorSsz"?: boolean;
   "payload.engineUntilSlot"?: number;
   "payload.beginReservations"?: boolean;
   "payload.alternateOrderGenerations"?: boolean;
@@ -206,6 +207,13 @@ export const builderOptions: CliCommandOptions<IBuilderCliArgs> = {
     group: "payload",
   },
 
+  "payload.constructorSsz": {
+    description:
+      "Request SSZ for changed Gloas payloads from the session constructor, accepting JSON from older servers",
+    type: "boolean",
+    default: false,
+    group: "payload",
+  },
   "payload.engineUntilSlot": {
     description:
       "Use the execution client instead of the session constructor through this proposal slot (inclusive), for the fork transition. Later slots use the constructor exclusively",

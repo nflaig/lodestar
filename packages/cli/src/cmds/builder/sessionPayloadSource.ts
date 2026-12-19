@@ -26,9 +26,10 @@ import {CELLS_PER_EXT_BLOB, FIELD_ELEMENTS_PER_BLOB, ForkName} from "@lodestar/p
 import {ssz} from "@lodestar/types";
 import {ErrorAborted, LodestarError, type Logger, isFetchError, sleep, toHex, withTimeout} from "@lodestar/utils";
 import {CONSTRUCTOR_STATUS_TIMEOUT_MS, type ConstructorStatusReader} from "./constructorStatus.js";
+import {SessionSszPayload, sessionSsz} from "./sessionPayloadSsz.js";
 
 type Rpc = Pick<JsonRpcHttpClient, "fetch">;
-type PayloadResponse = EngineApiRpcReturnTypes["engine_getPayloadV6"];
+type PayloadResponse = EngineApiRpcReturnTypes["engine_getPayloadV6"] | SessionSszPayload;
 type RetainedResponse = {
   orderMetadata?: unknown;
   retainedOfferVersion: number;
@@ -142,6 +143,7 @@ export class SessionPayloadSource implements PayloadSource {
     readonly id: string,
     private readonly rpc: (signal: AbortSignal) => Rpc,
     private readonly options: {
+      constructorSsz?: boolean;
       boundedAlternates?: boolean;
       beginReservations?: boolean;
       retainedAlternateOffers?: boolean;
@@ -646,9 +648,15 @@ export class SessionPayloadSource implements PayloadSource {
           ]
         : [handle.payloadId],
     };
+    const read = () => {
+      const rpc = this.rpc(signal);
+      return this.options.constructorSsz && entry.lease
+        ? rpc.fetch<LeasedResponse>(call, {ssz: sessionSsz(handle.payloadId, false)})
+        : rpc.fetch<PayloadResponse | LeasedResponse | null>(call);
+    };
     let received: PayloadResponse | LeasedResponse | null;
     try {
-      received = await this.rpc(signal).fetch<PayloadResponse | LeasedResponse | null>(call);
+      received = await read();
     } catch (error) {
       if (signal.aborted) throw new ErrorAborted();
       if (!isFetchError(error) || (error.code !== "UND_ERR_SOCKET" && error.code !== "ECONNRESET")) {
@@ -658,7 +666,7 @@ export class SessionPayloadSource implements PayloadSource {
       // Only this idempotent read may retry a pooled socket closing. Preserve
       // the slot's cancellation deadline and never replay begin/append calls.
       try {
-        received = await this.rpc(signal).fetch<PayloadResponse | LeasedResponse | null>(call);
+        received = await read();
       } catch (retryError) {
         if (entry.lease) entry.lease.ready = false;
         throw retryError;
@@ -824,6 +832,12 @@ export class SessionPayloadSource implements PayloadSource {
     }
   }
 
+  private async discardOffer(id: string): Promise<void> {
+    await this.rpc(AbortSignal.timeout(1000))
+      .fetch({method: "zbuilder_releasePayloadOfferV1", params: [id]})
+      .catch(() => {});
+  }
+
   private async getRetainedPayload(
     handle: BuildHandle,
     entry: SessionEntry,
@@ -831,13 +845,21 @@ export class SessionPayloadSource implements PayloadSource {
   ): Promise<BuiltPayload> {
     const started = performance.now();
     const startedUnix = Date.now();
+    const sszReply = this.options.constructorSsz ? sessionSsz(handle.payloadId, true) : undefined;
     let result: RetainedResponse;
     try {
-      result = await this.rpc(signal).fetch<RetainedResponse>({
-        method: "zbuilder_getRetainedPayloadV1",
-        params: [handle.payloadId],
-      });
+      const call = {method: "zbuilder_getRetainedPayloadV1", params: [handle.payloadId]};
+      const rpc = this.rpc(signal);
+      result = sszReply
+        ? await rpc.fetch<RetainedResponse>(call, {ssz: sszReply})
+        : await rpc.fetch<RetainedResponse>(call);
     } catch (error) {
+      // Only discard an identifiable new grant for this exact branch. Never
+      // retire a previously validated offer or replay the acquisition.
+      const id = sszReply?.failedOffer(entry.request);
+      if (id && id !== entry.latest?.offerEligibility?.retained?.id && belongsToConstructor(handle.payloadId, id)) {
+        await this.discardOffer(id);
+      }
       if (
         error instanceof ErrorJsonRpcResponse &&
         ["PayloadNotReady", "StaleOrderGeneration"].includes(error.response.error.message)
@@ -845,10 +867,7 @@ export class SessionPayloadSource implements PayloadSource {
         throw new PayloadSourceNotReady();
       throw error;
     }
-    // A token must belong to the same constructor instance as its allocation.
-    const instance = /^(?:native|begin)-([0-9a-f]{32})-/.exec(handle.payloadId)?.[1];
-    const token = /^offer-([0-9a-f]{32})-([1-9][0-9]{0,19})$/.exec(result?.offerId ?? "");
-    if (!instance || token?.[1] !== instance || BigInt(token[2]) > 0xffffffffffffffffn)
+    if (!belongsToConstructor(handle.payloadId, result?.offerId))
       throw new SessionPayloadError({
         code: SessionPayloadErrorCode.RESPONSE_MISMATCH,
         reason: "Invalid retained offer identity",
@@ -886,9 +905,7 @@ export class SessionPayloadSource implements PayloadSource {
       if (payload?.offerEligibility?.retained) {
         await this.releaseOffer(payload, AbortSignal.timeout(1000)).catch(() => {});
       } else {
-        await this.rpc(AbortSignal.timeout(1000))
-          .fetch({method: "zbuilder_releasePayloadOfferV1", params: [result.offerId]})
-          .catch(() => {});
+        await this.discardOffer(result.offerId);
       }
       throw error;
     }
@@ -1156,11 +1173,18 @@ export class SessionPayloadSource implements PayloadSource {
   }
 }
 
+function belongsToConstructor(sessionId: string, offerId: string | undefined): boolean {
+  const instance = /^(?:native|begin)-([0-9a-f]{32})-/.exec(sessionId)?.[1];
+  const token = /^offer-([0-9a-f]{32})-([1-9][0-9]{0,19})$/.exec(offerId ?? "");
+  return !!instance && token?.[1] === instance && BigInt(token[2]) <= 0xffffffffffffffffn;
+}
+
 function validateSessionPayload(sourceId: string, request: BuildRequest, response: PayloadResponse): BuiltPayload {
   const fail = (reason: string): never => {
     throw new SessionPayloadError({code: SessionPayloadErrorCode.RESPONSE_MISMATCH, reason});
   };
-  const parsed = parseExecutionPayload(ForkName.gloas, response);
+  const parsed =
+    response instanceof SessionSszPayload ? response.parse() : parseExecutionPayload(ForkName.gloas, response);
   const executionPayload = parsed.executionPayload as BuiltPayload["executionPayload"];
   const {blobsBundle, executionRequests, executionPayloadValue} = parsed;
   if (
