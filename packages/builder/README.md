@@ -109,6 +109,14 @@ payloads, including complete blob bundles. Add these flags to the existing build
 --bidding.updateCutoffBps 1000
 ```
 
+With an order-generation aware zbuilder, add `--payload.constructorSsz=true`
+to request SSZ for changed `zbuilder_getPayloadV2` payloads and full
+`zbuilder_getRetainedPayloadV1` responses. This avoids hex encoding transactions,
+blobs and block access lists. Requests, unchanged revisions, lease renewals and
+errors stay JSON. Older constructors can reply with JSON on the same request.
+Lodestar rejects malformed SSZ without replaying a retained offer request.
+Omit the flag to use JSON for all responses (the default).
+
 The constructor implements the private JSON-RPC methods `zbuilder_beginV1(parentHash,
 payloadAttributes, extraData?)`, `zbuilder_getPayloadV1(sessionId, knownBlockHash?)` and
 `zbuilder_endV1(sessionId)`. Begin returns `{sessionId}`. Get returns a complete Engine

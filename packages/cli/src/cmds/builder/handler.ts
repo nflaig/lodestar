@@ -61,6 +61,9 @@ export async function builderHandler(args: IBuilderCliArgs & GlobalArgs): Promis
   const transactionsFile = args["payload.transactionsFile"];
   const testingUrl = args["payload.testingUrl"];
   const constructorUrl = args["payload.constructorUrl"];
+  const constructorSsz = args["payload.constructorSsz"] ?? false;
+  if (constructorSsz && !constructorUrl)
+    throw new YargsError("--payload.constructorSsz requires --payload.constructorUrl");
   const engineUntilSlot = args["payload.engineUntilSlot"];
   if (
     engineUntilSlot !== undefined &&
@@ -311,6 +314,7 @@ export async function builderHandler(args: IBuilderCliArgs & GlobalArgs): Promis
           timeout: args["execution.timeout"],
         }),
       {
+        constructorSsz,
         boundedAlternates: alternateBranches,
         beginReservations,
         retainedAlternateOffers,
@@ -332,6 +336,7 @@ export async function builderHandler(args: IBuilderCliArgs & GlobalArgs): Promis
     }
     logger.info("Session payload source", {
       url: toPrintableUrl(constructorUrl),
+      constructorSsz,
       updateIntervalMs,
       updateCutoffBps,
       maxRevisionsPerSlot,

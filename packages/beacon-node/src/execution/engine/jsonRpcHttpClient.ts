@@ -48,6 +48,12 @@ interface RpcResponseError {
 }
 
 export type ReqOpts = {
+  /** Optional binary reply for a single call. JSON errors and old servers use the regular parser. */
+  ssz?: {
+    mediaType: string;
+    maxBytes: number;
+    decode: (bytes: Uint8Array) => {id: number; result: unknown};
+  };
   timeout?: number;
   // To label request metrics
   routeId?: string;
@@ -146,7 +152,9 @@ export class JsonRpcHttpClient implements IJsonRpcHttpClient {
   async fetch<R, P = IJson[]>(payload: RpcPayload<P>, opts?: ReqOpts): Promise<R> {
     return this.wrapWithEvents(
       async () => {
-        const res: RpcResponse<R> = await this.fetchJson({jsonrpc: "2.0", id: this.id++, ...payload}, opts);
+        const id = this.id++;
+        const res: RpcResponse<R> = await this.fetchJson({jsonrpc: "2.0", id, ...payload}, opts);
+        if (opts?.ssz && res.id !== id) throw new Error("RPC response ID mismatch");
         return parseRpcResponse(res, payload);
       },
       {payload}
@@ -263,6 +271,12 @@ export class JsonRpcHttpClient implements IJsonRpcHttpClient {
 
     try {
       const headers: Record<string, string> = {"Content-Type": "application/json"};
+      const ssz = opts?.ssz;
+      if (ssz) {
+        if (Array.isArray(json)) throw new Error("SSZ does not support batch requests");
+        headers.Accept = ssz.mediaType + ", application/json";
+        headers["Accept-Encoding"] = "identity";
+      }
       if (this.jwtSecret) {
         /**
          * ELs have a tight +-5 second freshness check on token's iat i.e. issued at
@@ -296,7 +310,39 @@ export class JsonRpcHttpClient implements IJsonRpcHttpClient {
 
       const streamTimer = this.metrics?.streamTime.startTimer({routeId});
       let bodyText: string;
+      const contentType = ssz && res.headers.get("content-type");
+      if (ssz && contentType === ssz.mediaType) {
+        let bytes: Uint8Array;
+        try {
+          const length = Number(res.headers.get("content-length"));
+          if (
+            !res.ok ||
+            !Number.isSafeInteger(length) ||
+            length <= 0 ||
+            length > ssz.maxBytes ||
+            (res.headers.get("content-encoding") ?? "identity") !== "identity"
+          ) {
+            await res.body?.cancel();
+            throw new Error("Invalid SSZ response framing");
+          }
+          bytes = new Uint8Array(await res.arrayBuffer());
+          if (bytes.length !== length) throw new Error("Incomplete SSZ response");
+        } finally {
+          streamTimer?.();
+        }
+        this.metrics?.responseBytes.inc({routeId}, bytes.length);
+        const parseTimer = this.metrics?.responseParseTime.startTimer({routeId, encoding: "ssz"});
+        try {
+          return ssz.decode(bytes) as R;
+        } finally {
+          parseTimer?.();
+        }
+      }
       try {
+        if (ssz && contentType?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
+          await res.body?.cancel();
+          throw new Error("Unexpected constructor response content type");
+        }
         bodyText = await res.text();
       } finally {
         streamTimer?.();
