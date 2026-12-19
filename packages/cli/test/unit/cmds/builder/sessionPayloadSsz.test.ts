@@ -135,6 +135,25 @@ describe("constructor SSZ v1", () => {
     expect(() => sessionSsz(alternateId, retained).decode(bytes)).toThrow();
   });
 
+  it("pins the native one-blob transaction, commitment, cell proofs and blob layout", () => {
+    const value = vector();
+    const infinity = Buffer.alloc(48);
+    infinity[0] = 0xc0;
+    // Signed by the native fixture for a single zero blob.
+    value.payload.payload.transactions = ssz.gloas.Transactions.fromJson([
+      "0x03f8860180020a83030d409400000000000000000000000000000000000030008080c002e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c44401401a0b5677927602db6f4b4baea075f58b04a7bd6690dc353a04d48f63919e85c8e24a006db8eba92f8e61272a7c3edc9a02765958d1b1be9129d5b89dd934bb8b5bc58",
+    ]);
+    value.payload.payload.blobGasUsed = 131072n;
+    value.payload.blobsBundle = {
+      commitments: [infinity],
+      proofs: Array.from({length: 128}, () => infinity),
+      blobs: [Buffer.alloc(131072)],
+    };
+    expect(createHash("sha256").update(SessionPayloadEnvelope.serialize(value)).digest("hex")).toBe(
+      "cae971707fe715ff6b0710f6825e2670dce9b655178a42330d189d976e3a147a"
+    );
+  });
+
   it.each([true, false])("renews a full SSZ candidate with JSON, empty membership=%s", async (empty) => {
     const {source, handle, reads} = await start((res, v, n) => {
       if (empty) {
