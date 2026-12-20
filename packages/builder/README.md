@@ -392,6 +392,14 @@ Positive intervals require this constructor source and must be at least 25 ms. T
 source cannot be combined with the controlled transaction-file source or its capture
 directory. `--payload.dryRun` builds without signing or publishing.
 
+With `--bidding.updateIntervalMs=25`, opt in to `--bidding.fastSlotPolling` to
+check for new revisions every 8 ms after a quick, unchanged primary lease renewal
+from 400 ms before slot start to 200 ms after it. An idle primary can issue about
+50 extra conditional reads per slot. Reads and publication remain sequential.
+New snapshots, generation transitions, updates taking at least 8 ms, alternate
+branches and unleased sources keep the regular cadence. The option leaves gossip
+deadlines, the update cutoff, durable writes and the revision limit unchanged.
+
 The beacon node emits `payload_attributes` once per slot, at two thirds of the slot before
 the proposal. To start construction earlier, run the builder's beacon node with
 `--emitPayloadAttributes --chain.emitPayloadAttributesEarly`. It then also emits as soon

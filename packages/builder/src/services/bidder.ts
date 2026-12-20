@@ -131,6 +131,8 @@ export type BidderOptions = {
   dryRun?: boolean;
   /** Poll successive ready snapshots when the source supports updates. Zero disables updates. */
   updateIntervalMs?: number;
+  /** Poll unchanged leased primary payloads faster around the proposal slot boundary. */
+  fastSlotPolling?: boolean;
   /** Stop updates this far into the proposal slot, in basis points. */
   updateCutoffBps?: number;
   /** Limit new offers across all parents without reducing recovery capacity for existing commitments. */
@@ -206,6 +208,9 @@ export class Bidder {
     private readonly modules: BidderModules,
     private readonly opts: BidderOptions
   ) {
+    if (opts.fastSlotPolling && (opts.updateIntervalMs !== 25 || !modules.orchestrator.supportsUpdates)) {
+      throw Error("FAST_SLOT_POLLING_REQUIRES_25MS_UPDATES");
+    }
     const stages = modules.gossipStages ?? [];
     if (
       stages.length &&
@@ -1969,11 +1974,20 @@ export class Bidder {
             );
         })
     );
+    let fastPollsScheduled = 0;
     try {
       await orchestrator.runUpdates(
         job,
         {
           intervalMs: this.opts.updateIntervalMs ?? 100,
+          fastPolling: this.opts.fastSlotPolling
+            ? {
+                slotStartMs: slotStart,
+                onSchedule: () => {
+                  fastPollsScheduled++;
+                },
+              }
+            : undefined,
           until,
           ...(this.opts.primaryHandoff
             ? {
@@ -2044,6 +2058,9 @@ export class Bidder {
       await publication;
     } finally {
       timerController.abort();
+      if (this.opts.fastSlotPolling) {
+        logger.debug("Finished primary slot polling", {slot, parentBlockHash, parentBlockRoot, fastPollsScheduled});
+      }
       await timer;
       await Promise.all(stagedPublications);
       await publication;

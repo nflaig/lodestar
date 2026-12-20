@@ -44,6 +44,34 @@ describe("cmds / builder / args handler", () => {
     } as unknown as IBuilderCliArgs & GlobalArgs);
   }
 
+  it.each([0, 100])("rejects fast slot polling with %d ms updates", async (interval) => {
+    await expect(
+      runBuilderHandler({
+        "params.GLOAS_FORK_EPOCH": "0",
+        "payload.constructorUrl": "http://127.0.0.1:8547",
+        "bidding.updateIntervalMs": interval,
+        "bidding.fastSlotPolling": true,
+      })
+    ).rejects.toThrow("--bidding.fastSlotPolling requires --bidding.updateIntervalMs=25");
+  });
+
+  it("opts in to fast slot polling without changing the configured base interval", async () => {
+    expect(builderOptions["bidding.fastSlotPolling"].default).toBe(false);
+    const secretKey = SecretKey.fromBytes(Buffer.alloc(32, 1));
+    vi.spyOn(keyLoader, "loadBuilderKeypair").mockResolvedValue({secretKey, publicKey: secretKey.toPublicKey()});
+    const marker = Error("stop before builder startup");
+    const init = vi.spyOn(Builder, "init").mockRejectedValue(marker);
+    await expect(
+      runBuilderHandler({
+        "params.GLOAS_FORK_EPOCH": "0",
+        "payload.constructorUrl": "http://127.0.0.1:8547",
+        "bidding.updateIntervalMs": 25,
+        "bidding.fastSlotPolling": true,
+      })
+    ).rejects.toBe(marker);
+    expect(init.mock.calls[0][0].bidding).toMatchObject({fastSlotPolling: true, updateIntervalMs: 25});
+  });
+
   it.each([undefined, false, true])("wires the unused-stage flag through builder initialization: %s", async (flag) => {
     expect(builderOptions["bidding.deferUnusedGossipStages"].default).toBe(false);
     const secretKey = SecretKey.fromBytes(Buffer.alloc(32, 1));

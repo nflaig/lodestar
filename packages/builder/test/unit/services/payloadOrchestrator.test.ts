@@ -712,6 +712,111 @@ describe("PayloadOrchestrator", () => {
     expect(onPayload.mock.calls).toEqual([[first], [second]]);
   });
 
+  it("shortens only quick, unchanged lease renewals near slot start and keeps every heartbeat", async () => {
+    const source = new StubPayloadSource();
+    const lease = {generation: "0x1", validUntil: 5000, validUntilUnixMs: 5000, ready: true};
+    const first = {...builtPayload(), offerEligibility: {generation: lease.generation, lease}};
+    const next = {...first, executionPayloadValue: 2n};
+    const reads: number[] = [];
+    source.getPayloadImpl = async () => {
+      const t = Date.now() - NOW;
+      reads.push(t);
+      if (t === 91) throw new PayloadSourceNotReady();
+      return t < 55 ? first : next;
+    };
+    const onPayload = vi.fn(async (_payload: BuiltPayload) => {
+      if (Date.now() === NOW + 124) await sleep(12);
+    });
+    const result = createOrchestrator(source).runUpdates(
+      buildJob(),
+      {intervalMs: 25, fastPolling: {slotStartMs: NOW + 450}, until: NOW + 150},
+      onPayload
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    await result;
+    // At 50 the window opens. A changed snapshot, a generation pause and a slow
+    // callback each restore the full interval before another conditional read.
+    expect(reads).toEqual([0, 25, 50, 58, 83, 91, 116, 124, 149]);
+    expect(onPayload.mock.calls.map(([payload]) => payload)).toEqual([
+      first,
+      first,
+      first,
+      next,
+      next,
+      next,
+      next,
+      next,
+    ]);
+  });
+
+  it.each([
+    {enabled: false, leased: true, expected: [0, 25, 50, 75]},
+    {enabled: true, leased: false, expected: [0, 25, 50, 75]},
+    {enabled: true, leased: true, expected: [0, 25, 33, 41, 66, 91]},
+  ])("returns to the regular cadence at the end of the fast window %j", async ({enabled, leased, expected}) => {
+    const source = new StubPayloadSource();
+    const payload = builtPayload();
+    const lease = {generation: "0x1", validUntil: 5000, validUntilUnixMs: 5000, ready: true};
+    if (leased) payload.offerEligibility = {generation: lease.generation, lease};
+    const reads: number[] = [];
+    source.getPayloadImpl = async () => {
+      reads.push(Date.now() - NOW);
+      return payload;
+    };
+    const result = createOrchestrator(source).runUpdates(
+      buildJob(),
+      {intervalMs: 25, fastPolling: enabled ? {slotStartMs: NOW - 151} : undefined, until: NOW + 100},
+      async () => {}
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    await result;
+    expect(reads).toEqual(expected);
+  });
+
+  it.each([
+    {alternate: true, intervalMs: 25},
+    {alternate: false, intervalMs: 50},
+  ])("keeps the configured interval for %j", async ({alternate, intervalMs}) => {
+    const source = new StubPayloadSource();
+    const lease = {generation: "0x1", validUntil: 5000, validUntilUnixMs: 5000, ready: true};
+    const payload = {...builtPayload(), offerEligibility: {generation: lease.generation, lease}};
+    source.getPayloadImpl = async () => payload;
+    const job = buildJob();
+    job.request.requireRetainedOffer = alternate;
+    const onSchedule = vi.fn();
+    const result = createOrchestrator(Object.assign(source, {supportsBoundedAlternates: true})).runUpdates(
+      job,
+      {intervalMs, fastPolling: {slotStartMs: NOW, onSchedule}, until: NOW + 125},
+      async () => {}
+    );
+    await vi.advanceTimersByTimeAsync(125);
+    await result;
+    expect(source.getPayloadCalls).toHaveLength(Math.ceil(125 / intervalMs));
+    expect(onSchedule).not.toHaveBeenCalled();
+  });
+
+  it("cancels the shorter wait and releases the session once", async () => {
+    const source = new StubPayloadSource();
+    const payload = builtPayload();
+    const lease = {generation: "0x1", validUntil: 5000, validUntilUnixMs: 5000, ready: true};
+    payload.offerEligibility = {generation: lease.generation, lease};
+    source.getPayloadImpl = async () => payload;
+    const controller = new AbortController();
+    const release = vi.fn(async () => {});
+    const result = createOrchestrator(Object.assign(source, {release}), controller).runUpdates(
+      buildJob(),
+      {intervalMs: 25, fastPolling: {slotStartMs: NOW}, until: NOW + 100},
+      async () => {}
+    );
+    const rejected = expect(result).rejects.toBeInstanceOf(ErrorAborted);
+    await vi.advanceTimersByTimeAsync(36);
+    controller.abort();
+    await rejected;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(source.getPayloadCalls).toHaveLength(3);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps unchanged payload polling bounded and releases on cancellation", async () => {
     const source = new StubPayloadSource();
     const payload = builtPayload();

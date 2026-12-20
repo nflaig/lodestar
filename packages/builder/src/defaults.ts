@@ -30,6 +30,7 @@ export const defaultOptions = {
     deadlineBps: 9500,
     getPayloadTimeout: 1000,
     updateIntervalMs: 0,
+    fastSlotPolling: false,
     updateCutoffBps: 1000,
     maxRevisionsPerSlot: MAX_BID_REVISIONS_PER_SLOT,
     alternateBranches: false,

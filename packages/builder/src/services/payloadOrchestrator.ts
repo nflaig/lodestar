@@ -11,9 +11,14 @@ import {
 
 const PREPARE_RETRY_DELAY = 100;
 const PRIMARY_HANDOFF_TIMEOUT_MS = 25;
+const FAST_POLL_INTERVAL_MS = 8;
+const FAST_POLL_BEFORE_SLOT_MS = 400;
+const FAST_POLL_AFTER_SLOT_MS = 200;
 
 type UpdateOptions = {
   intervalMs: number;
+  /** Absolute proposal slot start, only supplied for opt-in primary builds. */
+  fastPolling?: {slotStartMs: number; onSchedule?: () => void};
   until: number;
   beforeRelease?: (handle: BuildHandle, signal: AbortSignal) => Promise<void>;
 };
@@ -216,11 +221,12 @@ export class PayloadOrchestrator {
 
   private async runUpdateJob(
     job: PayloadBuildJob,
-    {intervalMs, until, beforeRelease}: UpdateOptions,
+    {intervalMs, fastPolling, until, beforeRelease}: UpdateOptions,
     onPayload: (payload: BuiltPayload) => Promise<void>,
     signal: AbortSignal
   ): Promise<void> {
     if (!Number.isSafeInteger(intervalMs) || intervalMs < 25) throw new RangeError("Invalid payload update interval");
+    const fastPoll = intervalMs === 25 && !isAlternateBuild(job.request) ? fastPolling : undefined;
     const handle = await this.prepare({...job, getPayloadAt: until}, signal);
     let previous: BuiltPayload | undefined;
     try {
@@ -255,7 +261,8 @@ export class PayloadOrchestrator {
         if (Date.now() >= until) break;
         // An unchanged leased candidate may become eligible again after a
         // slow durable write. Its heartbeat must retry selection/publication.
-        if (payload !== previous || payload.offerEligibility !== undefined) {
+        const unchanged = payload === previous;
+        if (!unchanged || payload.offerEligibility !== undefined) {
           await onPayload(payload);
           previous = payload;
         }
@@ -264,7 +271,22 @@ export class PayloadOrchestrator {
         if (now >= until) break;
         // Retrieval and durable publication share one interval. A minimum
         // yield preserves cancellation and event-loop fairness on slow updates.
-        await sleep(Math.min(Math.max(1, intervalMs - Math.max(0, now - started)), until - now), signal);
+        const elapsed = Math.max(0, now - started);
+        // Only shorten the idle wait after a cheap conditional lease renewal.
+        // Changes, backpressure and generation transitions keep the regular cadence.
+        let nextInterval = intervalMs;
+        if (
+          fastPoll &&
+          unchanged &&
+          payload.offerEligibility !== undefined &&
+          elapsed < FAST_POLL_INTERVAL_MS &&
+          started >= fastPoll.slotStartMs - FAST_POLL_BEFORE_SLOT_MS &&
+          started + FAST_POLL_INTERVAL_MS < Math.min(until, fastPoll.slotStartMs + FAST_POLL_AFTER_SLOT_MS)
+        ) {
+          nextInterval = FAST_POLL_INTERVAL_MS;
+          fastPoll.onSchedule?.();
+        }
+        await sleep(Math.min(Math.max(1, nextInterval - elapsed), until - now), signal);
       }
     } finally {
       // A demotion may retain an exact permission before ending its worker.
