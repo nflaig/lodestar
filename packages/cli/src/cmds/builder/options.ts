@@ -49,6 +49,7 @@ export type IBuilderCliArgs = LogArgs & {
   "bidding.gossipIdentitiesFile"?: string;
   "bidding.getPayloadTimeout": number;
   "bidding.updateIntervalMs": number;
+  "bidding.fastSlotPolling": boolean;
   "bidding.updateCutoffBps": number;
   "bidding.maxRevisionsPerSlot": number;
   "bidding.alternateBranches": boolean;
@@ -267,6 +268,14 @@ export const builderOptions: CliCommandOptions<IBuilderCliArgs> = {
     description: "Poll session payload snapshots at this interval in milliseconds; zero disables API bid updates",
     type: "number",
     default: defaultOptions.bidding.updateIntervalMs,
+    group: "bidding",
+  },
+
+  "bidding.fastSlotPolling": {
+    description:
+      "Poll unchanged primary leases every 8 ms from 400 ms before to 200 ms after slot start (requires 25 ms updates)",
+    type: "boolean",
+    default: defaultOptions.bidding.fastSlotPolling,
     group: "bidding",
   },
 

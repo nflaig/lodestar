@@ -67,7 +67,10 @@ describe("Bidder", () => {
   function createBidder(
     getBuilderStatus?: () => {status: BuilderStatus | undefined; balance: number | undefined},
     dryRun = false,
-    updateOptions?: Pick<BidderOptions, "updateIntervalMs" | "updateCutoffBps" | "maxRevisionsPerSlot">,
+    updateOptions?: Pick<
+      BidderOptions,
+      "updateIntervalMs" | "fastSlotPolling" | "updateCutoffBps" | "maxRevisionsPerSlot"
+    >,
     config = getConfig(ForkName.gloas),
     policyOptions?: Partial<ProportionalBidPolicyOpts>,
     clock = new ClockMock()
@@ -455,6 +458,47 @@ describe("Bidder", () => {
     expect(payloadSource.release).toHaveBeenCalledOnce();
     expect(logger.error).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])(
+    "uses the millisecond slot boundary and gossips once with fast polling %s",
+    async (enabled) => {
+      addProposerPreferences();
+      payloadSource.supportsUpdates = true;
+      const lease = {generation: "0x1", ready: true, validUntil: 0, validUntilUnixMs: 0};
+      const candidate = {
+        ...mockBuiltPayload({slot, parentHash: parentBlockHash, prevRandao}),
+        fork: ForkName.gloas as const,
+        offerEligibility: {generation: lease.generation, lease},
+      };
+      const reads: number[] = [];
+      payloadSource.getPayload.mockImplementation(async () => {
+        reads.push(Date.now());
+        lease.validUntil = performance.now() + 250;
+        lease.validUntilUnixMs = Date.now() + 250;
+        return candidate;
+      });
+      const {bidder, ledger} = createBidder(undefined, false, {
+        updateIntervalMs: 25,
+        fastSlotPolling: enabled,
+        updateCutoffBps: 1000,
+      });
+      const bidding = bidder.onPayloadAttributes(payloadAttributesEvent());
+      await vi.advanceTimersByTimeAsync(13200);
+      await bidding;
+      expect(reads.filter((t) => t >= 11575 && t <= 11625)).toEqual(
+        enabled ? [11575, 11600, 11608, 11616, 11624] : [11575, 11600, 11625]
+      );
+      expect(ledger.getBidsForSlot(slot)).toHaveLength(1);
+      expect(api.beacon.publishExecutionPayloadBid).toHaveBeenCalledOnce();
+      expect(payloadSource.release).toHaveBeenCalledOnce();
+      if (enabled) {
+        expect(logger.debug).toHaveBeenCalledWith(
+          "Finished primary slot polling",
+          expect.objectContaining({slot, fastPollsScheduled: 74})
+        );
+      }
+    }
+  );
 
   it("retries an unchanged leased candidate after its durable write outlives the first lease", async () => {
     addProposerPreferences();

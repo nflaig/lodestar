@@ -92,6 +92,7 @@ export async function builderHandler(args: IBuilderCliArgs & GlobalArgs): Promis
     throw new YargsError("--payload.dryRun requires --payload.outputDir");
   }
   const updateIntervalMs = args["bidding.updateIntervalMs"];
+  const fastSlotPolling = args["bidding.fastSlotPolling"] ?? false;
   const updateCutoffBps = args["bidding.updateCutoffBps"];
   const maxRevisionsPerSlot = args["bidding.maxRevisionsPerSlot"];
   const alternateBranches = args["bidding.alternateBranches"] ?? false;
@@ -138,6 +139,9 @@ export async function builderHandler(args: IBuilderCliArgs & GlobalArgs): Promis
     (updateIntervalMs !== 0 && (updateIntervalMs < 25 || !constructorUrl))
   ) {
     throw new YargsError("Payload updates require --payload.constructorUrl and an interval of at least 25 ms");
+  }
+  if (fastSlotPolling && updateIntervalMs !== 25) {
+    throw new YargsError("--bidding.fastSlotPolling requires --bidding.updateIntervalMs=25");
   }
   if (!Number.isSafeInteger(updateCutoffBps) || updateCutoffBps < 0 || updateCutoffBps > 10000) {
     throw new YargsError("--bidding.updateCutoffBps must be between 0 and 10000");
@@ -338,6 +342,7 @@ export async function builderHandler(args: IBuilderCliArgs & GlobalArgs): Promis
       url: toPrintableUrl(constructorUrl),
       constructorSsz,
       updateIntervalMs,
+      fastSlotPolling,
       updateCutoffBps,
       maxRevisionsPerSlot,
       alternateBranches,
@@ -414,6 +419,7 @@ export async function builderHandler(args: IBuilderCliArgs & GlobalArgs): Promis
       deadlineBps: args["bidding.deadlineBps"],
       getPayloadTimeout: args["bidding.getPayloadTimeout"],
       updateIntervalMs,
+      fastSlotPolling,
       updateCutoffBps,
       maxRevisionsPerSlot,
       alternateBranches,
