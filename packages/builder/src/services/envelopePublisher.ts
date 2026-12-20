@@ -167,7 +167,8 @@ export class EnvelopePublisher {
           kzgProofs: contents.kzgProofs,
           blobs: contents.blobs,
         },
-        broadcastValidation: routes.beacon.BroadcastValidation.gossip,
+        // Check for a conflicting proposal at the beacon node just before it broadcasts the payload.
+        broadcastValidation: routes.beacon.BroadcastValidation.consensusAndEquivocation,
       },
       {signal, timeoutMs}
     );

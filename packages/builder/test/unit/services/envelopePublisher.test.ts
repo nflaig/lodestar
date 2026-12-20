@@ -63,7 +63,7 @@ describe("EnvelopePublisher", () => {
           kzgProofs: contents.kzgProofs,
           blobs: contents.blobs,
         },
-        broadcastValidation: routes.beacon.BroadcastValidation.gossip,
+        broadcastValidation: routes.beacon.BroadcastValidation.consensusAndEquivocation,
       },
       {signal: expect.any(AbortSignal)}
     );
