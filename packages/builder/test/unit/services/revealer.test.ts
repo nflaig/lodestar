@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {afterEach, beforeEach, describe, expect, it, vi} from "vitest";
-import {ApiError} from "@lodestar/api";
+import {ApiError, routes} from "@lodestar/api";
 import {createBeaconConfig} from "@lodestar/config";
 import {getConfig} from "@lodestar/config/test-utils";
 import {SecretKey} from "@lodestar/native/blst";
@@ -342,6 +342,9 @@ describe("Revealer", () => {
     await revealer.onBlock(observed);
 
     expect(api.beacon.publishExecutionPayloadEnvelope).toHaveBeenCalledTimes(2);
+    for (const [request] of api.beacon.publishExecutionPayloadEnvelope.mock.calls) {
+      expect(request.broadcastValidation).toBe(routes.beacon.BroadcastValidation.consensusAndEquivocation);
+    }
     expect(logger.debug).toHaveBeenCalledWith(
       "Retrying execution payload reveal",
       expect.objectContaining({attempt: 2})
