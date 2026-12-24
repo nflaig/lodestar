@@ -552,7 +552,9 @@ export class CommitmentJournal {
       if (match[1] === "bid") {
         const record = this.exposure.get(name);
         const ids = record?.metadata?.orderIds;
-        if (ids && record?.commitment && !this.exposureFailure) {
+        // A recovered bid can have exact membership but no usable timestamp.
+        // Remember its IDs even after the time barrier below has passed.
+        if (ids && !this.exposureFailure) {
           for (const id of ids) this.prunedOrderIds.add(id);
           if (this.prunedOrderIds.fillBps === 10_000) this.exposureFailure ??= "pruned_filter_full";
         }

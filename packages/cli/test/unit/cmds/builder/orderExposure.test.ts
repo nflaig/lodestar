@@ -127,20 +127,25 @@ describe("private order exposure API", () => {
     expect(m.query).toHaveBeenCalledWith(m.payload);
   });
 
-  it.each([{orderId: "0x12"}, {generation: "0x00"}, {namespace: "0x1"}, {admittedAtUnixMs: -1}, {extra: true}])(
-    "rejects malformed query fields: %j",
-    async (changed) => {
-      const m = setup();
-      const response = await m.server.inject({
-        method: "POST",
-        url: "/internal/v1/order-exposure",
-        headers: {authorization: `Bearer ${m.token}`},
-        payload: {...m.payload, ...changed},
-      });
-      expect(response.statusCode).toBe(400);
-      expect(m.query).not.toHaveBeenCalled();
-    }
-  );
+  it.each([
+    {orderId: "0x12"},
+    {orderId: `0x${"AB".repeat(32)}`},
+    {orderId: `0x${"ab".repeat(32)}ff`},
+    {generation: "0x00"},
+    {namespace: "0x1"},
+    {admittedAtUnixMs: -1},
+    {extra: true},
+  ])("rejects malformed query fields: %j", async (changed) => {
+    const m = setup();
+    const response = await m.server.inject({
+      method: "POST",
+      url: "/internal/v1/order-exposure",
+      headers: {authorization: `Bearer ${m.token}`},
+      payload: {...m.payload, ...changed},
+    });
+    expect(response.statusCode).toBe(400);
+    expect(m.query).not.toHaveBeenCalled();
+  });
 
   it("has no endpoint without the opt-in token file", async () => {
     const m = setup(false);

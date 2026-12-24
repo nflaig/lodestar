@@ -777,7 +777,9 @@ partitions of 2^23 bits, each indexed by a separate word of the order digest.
 Repeated IDs set the same bits. There is no eviction or rotation within a
 publisher instance. False positives become more frequent as the filter fills.
 Full saturation disables absence claims. Restarting creates a new instance
-that cannot certify absence for admissions under the old instance.
+that cannot certify absence for admissions under the old instance. The filter
+does not survive a restart. A fresh admission under the new instance covers
+only that admission, even if a previous instance pruned the same ID.
 
 The authenticated capabilities response includes the following diagnostics.
 

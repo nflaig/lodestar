@@ -448,6 +448,27 @@ describe("order exposure receipts", () => {
     expect(recovered.queryExposure(orderId, time).coverageComplete).toBe(false);
   });
 
+  it("remembers known IDs when a recovered bid lacks its exposure timestamp", async () => {
+    vi.useFakeTimers();
+    const {directory} = setup();
+    const {bid, stored} = fixture();
+    const data = {
+      version: 2,
+      signedBid: ssz.gloas.SignedExecutionPayloadBid.toJson(bid),
+      orderMetadata: stored.payload.orderMetadata,
+    };
+    const root = toRootHex(ssz.gloas.SignedExecutionPayloadBid.hashTreeRoot(bid));
+    const checksum = createHash("sha256").update(JSON.stringify(data)).digest("hex");
+    fs.writeFileSync(path.join(directory, `bid-100-${root}.json`), JSON.stringify({data, checksum}));
+    const recovered = new CommitmentJournal(directory, identity);
+    const before = Date.now();
+    recovered.prune(101 + BID_HISTORY_SLOTS);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(recovered.queryExposure(otherId, before).coverageComplete).toBe(false);
+    expect(recovered.queryExposure(otherId, Date.now()).coverageComplete).toBe(true);
+    expect(recovered.queryExposure(orderId, Date.now())).toMatchObject({coverageComplete: false, commitmentCount: 0});
+  });
+
   it.each([{ids: []}, {ids: [otherId]}])(
     "preserves absence across sixty seconds of unrelated pruning: $ids",
     async ({ids}) => {
