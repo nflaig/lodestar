@@ -10,12 +10,17 @@ export type ExecutionBuilderArgs = {
   "builder.bidDelay"?: number;
   "builder.bidRequests"?: number;
   "builder.bidStream"?: boolean;
+  "builder.bidStreaming"?: boolean;
   "builder.faultInspectionWindow"?: number;
   "builder.allowedFaults"?: number;
+  "builder.banSlots"?: number;
 };
 
 /** Circuit breaker thresholds, also consumed by the chain options for the post-gloas breaker */
-export type CircuitBreakerArgs = Pick<ExecutionBuilderArgs, "builder.faultInspectionWindow" | "builder.allowedFaults">;
+export type CircuitBreakerArgs = Pick<
+  ExecutionBuilderArgs,
+  "builder.faultInspectionWindow" | "builder.allowedFaults" | "builder.banSlots"
+>;
 
 export function parseArgs(args: ExecutionBuilderArgs): IBeaconNodeOptions["executionBuilder"] {
   if (Array.isArray(args["builder.url"]) || args["builder.url"]?.includes(",http")) {
@@ -47,6 +52,7 @@ export function parseArgs(args: ExecutionBuilderArgs): IBeaconNodeOptions["execu
     bidDelay,
     bidRequests,
     bidStream: args["builder.bidStream"] ?? defaultExecutionBuilderHttpOpts.bidStream,
+    bidStreaming: args["builder.bidStreaming"],
     faultInspectionWindow: args["builder.faultInspectionWindow"],
     allowedFaults: args["builder.allowedFaults"],
   };
@@ -109,6 +115,14 @@ export const options: CliCommandOptions<ExecutionBuilderArgs> = {
     group: "builder",
   },
 
+  "builder.bidStreaming": {
+    description:
+      "Enable experimental WebSocket bid streaming from external builders ahead of proposals. Requires a single immediate round with builder.bidStream disabled. Uses `builder.bidDeadline` as the stream auction deadline. Post-Gloas only",
+    type: "boolean",
+    default: defaultExecutionBuilderHttpOpts.bidStreaming,
+    group: "builder",
+  },
+
   "builder.faultInspectionWindow": {
     type: "number",
     description:
@@ -120,6 +134,14 @@ export const options: CliCommandOptions<ExecutionBuilderArgs> = {
     type: "number",
     description:
       "Number of missed slots allowed within `faultInspectionWindow` before ignoring the external builder (pre-gloas). Post-gloas, sets the tolerated rate of canonical EMPTY blocks, defined as `allowedFaults` out of `faultInspectionWindow` and applied to canonical blocks in the window",
+    group: "builder",
+  },
+
+  "builder.banSlots": {
+    hidden: true,
+    type: "number",
+    description:
+      "Number of slots a builder is banned for the first time it does not deliver a valid payload, doubled with each further offense. Set to 0 to disable builder bans, else at least 2. Post-gloas only",
     group: "builder",
   },
 };
