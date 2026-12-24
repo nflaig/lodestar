@@ -137,6 +137,7 @@ async
 auth
 backfill
 beaconcha
+bidStream
 blockRoot
 blockchain
 blockspace
