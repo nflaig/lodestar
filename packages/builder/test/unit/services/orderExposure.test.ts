@@ -53,7 +53,11 @@ class Thread extends EventEmitter {
     } catch (error) {
       reply.error = error instanceof Error ? error.message : String(error);
     }
-    reply.coverageLost = !this.journal.hasExposureCoverage();
+    reply.coverageFailure = this.journal.exposureFailureReason;
+    if (request.operation.kind === "prune") {
+      reply.prunedOrderFilterFillBps = this.journal.prunedOrderFilterFillBps;
+      reply.prunedThroughUnixMs = this.journal.exposurePrunedThroughUnixMs;
+    }
     this.emit("message", reply);
   }
   async terminate(): Promise<number> {
@@ -168,7 +172,7 @@ describe("order exposure receipts", () => {
     expect(recovered.hasExposureCoverage()).toBe(true);
     const thread = new Thread(recovered);
     const worker = new AsyncCommitmentJournal(thread);
-    thread.emit("message", {id: 0, coverageLost: !recovered.hasExposureCoverage()});
+    thread.emit("message", {id: 0, coverageFailure: recovered.exposureFailureReason});
     const exposure = new OrderExposure([worker]);
     expect(exposure.capabilities().ready).toBe(true);
     const absent = exposure.query(request(exposure, otherId));
@@ -268,6 +272,7 @@ describe("order exposure receipts", () => {
     vi.advanceTimersByTime(1000);
     for (const instance of [journal, recovered]) {
       expect(instance.hasExposureCoverage()).toBe(false);
+      expect(instance.exposureFailureReason).toBe("index_limit");
       expect(instance.queryExposure(otherId, Date.now()).coverageComplete).toBe(false);
     }
     const fresh = distinctFixture(1, [otherId], currentSlot + BID_HISTORY_SLOTS + 1);
@@ -443,6 +448,27 @@ describe("order exposure receipts", () => {
     expect(recovered.queryExposure(orderId, time).coverageComplete).toBe(false);
   });
 
+  it("remembers known IDs when a recovered bid lacks its exposure timestamp", async () => {
+    vi.useFakeTimers();
+    const {directory} = setup();
+    const {bid, stored} = fixture();
+    const data = {
+      version: 2,
+      signedBid: ssz.gloas.SignedExecutionPayloadBid.toJson(bid),
+      orderMetadata: stored.payload.orderMetadata,
+    };
+    const root = toRootHex(ssz.gloas.SignedExecutionPayloadBid.hashTreeRoot(bid));
+    const checksum = createHash("sha256").update(JSON.stringify(data)).digest("hex");
+    fs.writeFileSync(path.join(directory, `bid-100-${root}.json`), JSON.stringify({data, checksum}));
+    const recovered = new CommitmentJournal(directory, identity);
+    const before = Date.now();
+    recovered.prune(101 + BID_HISTORY_SLOTS);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(recovered.queryExposure(otherId, before).coverageComplete).toBe(false);
+    expect(recovered.queryExposure(otherId, Date.now()).coverageComplete).toBe(true);
+    expect(recovered.queryExposure(orderId, Date.now())).toMatchObject({coverageComplete: false, commitmentCount: 0});
+  });
+
   it.each([{ids: []}, {ids: [otherId]}])(
     "preserves absence across sixty seconds of unrelated pruning: $ids",
     async ({ids}) => {
@@ -500,58 +526,87 @@ describe("order exposure receipts", () => {
     await primary.worker.close();
   });
 
-  it("bounds forgotten IDs at 8192, does not charge duplicates and makes overflow sticky", async () => {
+  it("keeps unrelated absence available past 8192 pruned IDs without forgetting reused IDs", async () => {
     vi.useFakeTimers();
     const primary = setup();
-    const {journal} = primary;
-    const exposure = new OrderExposure([primary.worker]);
+    const staged = setup();
+    const {journal, worker} = staged;
+    const exposure = new OrderExposure([primary.worker, worker]);
     const q = request(exposure);
-    const admitted = Date.now();
-    const id = (n: number) => `0x${n.toString(16).padStart(64, "0")}`;
-    for (let i = 0; i < 32; i++) {
+    const id = (n: number) => toRootHex(createHash("sha256").update(String(n)).digest());
+    const prune = async (slot: number) => {
+      const done = worker.prune(slot + BID_HISTORY_SLOTS + 1);
+      staged.thread.finish();
+      await done;
+    };
+    const query = (orderId: string) => {
+      const result = exposure.query({...q, orderId, admittedAtUnixMs: Date.now()});
+      primary.thread.finish();
+      staged.thread.finish();
+      return result;
+    };
+    expect(exposure.capabilities().maxPrunedOrderFilterFillBps).toBe(0);
+    for (let i = 0; i < 40; i++) {
       const f = distinctFixture(
         i,
         Array.from({length: 256}, (_, n) => id(i * 256 + n)),
         100 + i
       );
       journal.retain(f.bid, f.stored);
-      journal.prune(101 + i + BID_HISTORY_SLOTS);
-      expect(journal.queryExposure(otherId, admitted).coverageComplete, `batch ${i}`).toBe(true);
+      await prune(100 + i);
     }
-    const duplicate = distinctFixture(32, [id(0), id(8191)], 132);
+    const fill = exposure.capabilities().maxPrunedOrderFilterFillBps;
+    expect(fill).toBeGreaterThan(0);
+    const duplicate = distinctFixture(40, [id(0), id(8191)], 140);
     journal.retain(duplicate.bid, duplicate.stored);
-    journal.prune(133 + BID_HISTORY_SLOTS);
-    expect(journal.hasExposureCoverage()).toBe(true);
-    expect(journal.queryExposure(otherId, admitted).coverageComplete).toBe(true);
+    await prune(140);
+    expect(exposure.capabilities()).toMatchObject({
+      ready: true,
+      publisherInstance: q.admittedPublisherInstance,
+      maxPrunedOrderFilterFillBps: fill,
+    });
 
-    const overflow = distinctFixture(33, [id(8192)], 133);
-    journal.retain(overflow.bid, overflow.stored);
-    journal.prune(134 + BID_HISTORY_SLOTS);
-    expect(journal.hasExposureCoverage()).toBe(false);
     vi.advanceTimersByTime(60_000);
-    journal.prune(200 + BID_HISTORY_SLOTS);
-    for (const queried of [id(0), id(8191), id(8192), otherId]) {
-      expect(journal.queryExposure(queried, Date.now()), queried).toMatchObject({
+    await prune(300);
+    for (const n of [0, 8191, 8192, 10239]) {
+      expect(await query(id(n))).toMatchObject({
+        priorCommitmentExposure: "unknown",
         coverageComplete: false,
         commitmentCount: 0,
         commitments: [],
       });
     }
-    const unknown = exposure.query({...q, orderId: id(0), admittedAtUnixMs: Date.now()});
-    primary.thread.finish();
-    expect(await unknown).toMatchObject({priorCommitmentExposure: "unknown", coverageComplete: false});
-    expect(exposure.capabilities()).toMatchObject({ready: false});
-    expect(exposure.capabilities().publisherInstance).not.toBe(q.admittedPublisherInstance);
-    const retained = distinctFixture(34, [id(0)], 300);
-    journal.retain(retained.bid, retained.stored);
-    const positive = exposure.query({...q, orderId: id(0), admittedAtUnixMs: Date.now()});
-    primary.thread.finish();
-    expect(await positive).toMatchObject({
+    expect(await query(otherId)).toMatchObject({priorCommitmentExposure: "none", coverageComplete: true});
+    const retained = distinctFixture(41, [id(0)], 301);
+    primary.journal.retain(retained.bid, retained.stored);
+    expect(await query(id(0))).toMatchObject({
       priorCommitmentExposure: "possible",
       coverageComplete: false,
       commitmentCount: 1,
     });
     await primary.worker.close();
+    await worker.close();
+  });
+
+  it("treats a pruned filter collision as unknown without inventing a commitment", async () => {
+    vi.useFakeTimers();
+    const {journal, worker, thread} = setup();
+    const exposure = new OrderExposure([worker]);
+    const f = fixture(0, [orderId, otherId]);
+    journal.retain(f.bid, f.stored);
+    journal.prune(101 + BID_HISTORY_SLOTS);
+    // Each partition of this fresh ID matches a different half of the two remembered IDs.
+    const collision = orderId.slice(0, 34) + otherId.slice(34);
+    const result = exposure.query(request(exposure, collision));
+    thread.finish();
+    expect(await result).toMatchObject({
+      priorCommitmentExposure: "unknown",
+      coverageComplete: false,
+      commitmentCount: 0,
+      commitments: [],
+    });
+    expect(exposure.capabilities().ready).toBe(true);
+    await worker.close();
   });
 
   it("does not clear unknown membership's global barrier when a known record is later pruned", () => {
@@ -876,6 +931,58 @@ describe("order exposure receipts", () => {
     await primary.worker.close();
   });
 
+  it("preserves a worker's loss of coverage even without diagnostic details", async () => {
+    const {journal} = setup();
+    const thread = new Thread(journal);
+    const worker = new AsyncCommitmentJournal(thread);
+    thread.emit("message", {id: 0, coverageLost: true});
+    const exposure = new OrderExposure([worker]);
+    expect(exposure.capabilities()).toMatchObject({
+      ready: false,
+      firstCoverageFailure: {reason: "worker_unavailable", journalIndex: 0},
+    });
+    const result = exposure.query(request(exposure));
+    thread.finish();
+    expect(await result).toMatchObject({priorCommitmentExposure: "unknown", coverageComplete: false});
+    await worker.close();
+  });
+
+  it("reports the conservative prune boundary and preserves the first failed journal after a late reply", async () => {
+    vi.useFakeTimers();
+    const primary = setup();
+    const staged = setup();
+    const exposure = new OrderExposure([primary.worker, staged.worker]);
+    const f = fixture(1, null);
+    staged.journal.retain(f.bid, f.stored);
+    const prune = staged.worker.prune(101 + BID_HISTORY_SLOTS);
+    staged.thread.finish();
+    await prune;
+    expect(exposure.capabilities()).toMatchObject({
+      ready: true,
+      prunedThroughUnixMs: Date.now() + 22,
+      firstCoverageFailure: null,
+    });
+
+    const late = staged.worker.prune(102 + BID_HISTORY_SLOTS);
+    const rejected = expect(late).rejects.toThrow("COMMITMENT_WORKER_TIMEOUT");
+    await vi.advanceTimersByTimeAsync(10_001);
+    await rejected;
+    const failure = exposure.capabilities();
+    expect(failure).toMatchObject({
+      ready: false,
+      firstCoverageFailure: {reason: "worker_timeout", journalIndex: 1, observedAtUnixMs: Date.now()},
+    });
+    staged.thread.finish();
+    vi.setSystemTime(Date.now() - 1);
+    expect(exposure.capabilities()).toMatchObject({
+      ready: false,
+      firstCoverageFailure: failure.firstCoverageFailure,
+      publisherInstance: failure.publisherInstance,
+    });
+    await primary.worker.close();
+    await staged.worker.close();
+  });
+
   it("invalidates absence after a forward clock discontinuity", async () => {
     vi.useFakeTimers();
     const primary = setup();
@@ -884,6 +991,7 @@ describe("order exposure receipts", () => {
     vi.setSystemTime(Date.now() + 10_000);
     const capability = exposure.capabilities();
     expect(capability.ready).toBe(false);
+    expect(capability.firstCoverageFailure).toMatchObject({reason: "publisher_clock", journalIndex: null});
     expect(capability.publisherInstance).not.toBe(q.admittedPublisherInstance);
     const result = exposure.query(q);
     primary.thread.finish();
@@ -902,6 +1010,7 @@ describe("order exposure receipts", () => {
     primary.journal.retain(f.bid, f.stored);
     vi.setSystemTime(Date.now() + 500);
     expect(primary.journal.queryExposure(orderId, q.admittedAtUnixMs).commitmentCount).toBe(1);
+    expect(primary.journal.exposureFailureReason).toBe("journal_clock");
     primary.journal.prune(100 + BID_HISTORY_SLOTS + 1);
     const result = exposure.query(q);
     primary.thread.finish();
@@ -930,7 +1039,10 @@ describe("order exposure receipts", () => {
     const next = exposure.capabilities();
     expect(next.ready).toBe(false);
     expect(next.publisherInstance).not.toBe(first.publisherInstance);
-    expect(new OrderExposure([primary.worker, undefined]).capabilities().ready).toBe(false);
+    expect(new OrderExposure([primary.worker, undefined]).capabilities()).toMatchObject({
+      ready: false,
+      firstCoverageFailure: {reason: "missing_journal", journalIndex: 1},
+    });
     await primary.worker.close();
   });
 

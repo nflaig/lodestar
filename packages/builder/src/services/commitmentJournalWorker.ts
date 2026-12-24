@@ -47,6 +47,13 @@ port.on("message", ({id, operation}: JournalRequest) => {
     reference,
     exposure,
     coverageLost: !journal.hasExposureCoverage(),
+    coverageFailure: journal.exposureFailureReason,
+    prunedThroughUnixMs: operation.kind === "prune" ? journal.exposurePrunedThroughUnixMs : undefined,
+    prunedOrderFilterFillBps: operation.kind === "prune" ? journal.prunedOrderFilterFillBps : undefined,
   } satisfies JournalReply);
 });
-port.postMessage({id: 0, coverageLost: !journal.hasExposureCoverage()} satisfies JournalReply);
+port.postMessage({
+  id: 0,
+  coverageLost: !journal.hasExposureCoverage(),
+  coverageFailure: journal.exposureFailureReason,
+} satisfies JournalReply);
