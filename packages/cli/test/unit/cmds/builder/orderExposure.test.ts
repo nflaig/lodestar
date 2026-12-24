@@ -33,6 +33,9 @@ function setup(enabled = true) {
     publisherInstance: "12345678-1234-4234-8234-123456789012",
     ready: true,
     coverageSinceUnixMs: 1,
+    maxPrunedOrderFilterFillBps: 73,
+    prunedThroughUnixMs: 0,
+    firstCoverageFailure: null,
     observedAtUnixMs: 2,
   };
   const capabilities = vi.spyOn(exposure, "capabilities").mockReturnValue(capability);
@@ -107,7 +110,7 @@ describe("private order exposure API", () => {
       payload: {version: 1, action: "capabilities"},
     });
     expect(capabilities.statusCode).toBe(200);
-    expect(capabilities.json()).toMatchObject({ready: true, observedAtUnixMs: 2});
+    expect(capabilities.json()).toMatchObject({ready: true, observedAtUnixMs: 2, maxPrunedOrderFilterFillBps: 73});
     const response = await m.server.inject({
       method: "POST",
       url: "/internal/v1/order-exposure",

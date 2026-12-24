@@ -28,11 +28,29 @@ export type JournalExposure = {
   commitments: OrderCommitment[];
 };
 
+export type JournalCoverageFailure =
+  | "journal_clock"
+  | "journal_failed"
+  | "index_limit"
+  | "pruned_filter_full"
+  | "worker_timeout"
+  | "worker_error"
+  | "worker_unavailable";
+
+type CoverageFailure = {
+  reason: JournalCoverageFailure | "missing_journal" | "publisher_clock";
+  journalIndex: number | null;
+  observedAtUnixMs: number;
+};
+
 export type OrderExposureCapabilities = {
   version: 1;
   ready: boolean;
   publisherInstance: string;
   coverageSinceUnixMs: number;
+  maxPrunedOrderFilterFillBps: number;
+  prunedThroughUnixMs: number;
+  firstCoverageFailure: CoverageFailure | null;
   observedAtUnixMs: number;
 };
 
@@ -63,7 +81,7 @@ export class OrderExposure {
   private readonly coverageSinceUnixMs = Date.now();
   private lastUnix = this.coverageSinceUnixMs;
   private readonly firstMonotonic = performance.now();
-  private failed = false;
+  private firstFailure: CoverageFailure | null = null;
   private querying = false;
 
   constructor(private readonly journals: readonly (AsyncCommitmentJournal | undefined)[]) {}
@@ -72,9 +90,15 @@ export class OrderExposure {
     this.checkCoverage();
     return {
       version: 1,
-      ready: !this.failed,
+      ready: !this.firstFailure,
+      firstCoverageFailure: this.firstFailure,
+      prunedThroughUnixMs: Math.max(0, ...this.journals.map((journal) => journal?.prunedThroughUnixMs ?? 0)),
       publisherInstance: this.publisherInstance,
       coverageSinceUnixMs: this.coverageSinceUnixMs,
+      maxPrunedOrderFilterFillBps: Math.max(
+        0,
+        ...this.journals.map((journal) => journal?.prunedOrderFilterFillBps ?? 0)
+      ),
       observedAtUnixMs: this.lastUnix,
     };
   }
@@ -113,7 +137,7 @@ export class OrderExposure {
       const barrierComplete = results.length === this.journals.length && known.length === this.journals.length;
       const coverageComplete =
         barrierComplete &&
-        !this.failed &&
+        !this.firstFailure &&
         capability.publisherInstance === this.publisherInstance &&
         request.admittedPublisherInstance === this.publisherInstance &&
         request.admittedAtUnixMs >= this.coverageSinceUnixMs &&
@@ -148,15 +172,22 @@ export class OrderExposure {
   private checkCoverage(): void {
     const unix = Date.now();
     const monotonic = performance.now();
-    if (
-      !this.failed &&
-      (this.journals.length === 0 ||
-        this.journals.some((journal) => !journal?.isHealthy()) ||
+    if (!this.firstFailure) {
+      const index = this.journals.findIndex((journal) => !journal?.isHealthy());
+      if (this.journals.length === 0 || index >= 0) {
+        const journal = this.journals[index];
+        this.firstFailure = {
+          reason: journal ? (journal.exposureFailureReason ?? "worker_unavailable") : "missing_journal",
+          journalIndex: index >= 0 ? index : null,
+          observedAtUnixMs: unix,
+        };
+      } else if (
         unix < this.lastUnix ||
-        Math.abs(unix - this.coverageSinceUnixMs - (monotonic - this.firstMonotonic)) > EXPOSURE_CLOCK_TOLERANCE_MS)
-    ) {
-      this.failed = true;
-      this.publisherInstance = randomUUID();
+        Math.abs(unix - this.coverageSinceUnixMs - (monotonic - this.firstMonotonic)) > EXPOSURE_CLOCK_TOLERANCE_MS
+      ) {
+        this.firstFailure = {reason: "publisher_clock", journalIndex: null, observedAtUnixMs: unix};
+      }
+      if (this.firstFailure) this.publisherInstance = randomUUID();
     }
     this.lastUnix = unix;
   }

@@ -753,8 +753,9 @@ Absence requires a matching continuously covered publisher instance and complete
 history covering admission. Legacy records, unknown membership, lost journal coverage,
 detected clock discontinuities, missing identities, or incomplete barriers
 prevent an absence claim. A retained positive is still reported when another
-journal is unavailable. Each journal bounds its evidence index to 8,192 records
-and 16 MiB; exceeding either limit makes absence unavailable for that instance.
+journal is unavailable. Each journal bounds its retained evidence index by
+the journal file quota, 64 MiB of encoded records and 32 KiB per bid.
+Exceeding a limit disables absence claims for that publisher instance.
 Queries return at most 64 commitments, with a total count and truncation marker.
 There is one active query per publisher and a 1 KiB request limit. A response
 timeout keeps that query occupied until its outstanding journal work settles.
@@ -763,21 +764,32 @@ its queue slot does not consume the existing capacity for reveal writes.
 
 Publisher and journal clocks are checked against their initial monotonic clock
 observations. A difference above 10 ms permanently disables absence claims for
-that instance. Every prune checks the clock. When a complete bid record is
-removed, its exact order IDs remain remembered; a query for one of those IDs
-returns unknown unless a retained positive commitment is still available.
-Pruning known empty or unrelated records does not invalidate absence for other
-orders. Missing or incomplete records still advance the global coverage
-boundary to at least the prune time plus a conservative 22 ms margin; an
-admission before that boundary cannot regain absence merely by waiting.
+that instance. Every prune checks the clock. When pruning a bid with known
+membership, the journal inserts its order IDs into an append-only Bloom filter.
+Order IDs can recur, even with a later admission time. A match returns
+`unknown` unless a retained commitment establishes `possible`. A false positive
+can only withhold an absence claim for the queried ID. The filter cannot create
+a commitment or erase evidence. A missing or incomplete record still advances
+the global coverage boundary to at least the prune time plus 22 ms.
 
-Each journal remembers at most 8,192 distinct pruned order IDs. Repeated IDs do
-not consume additional entries. Exceeding that limit permanently disables
-absence for the publisher instance before any remembered IDs are discarded,
-including for queries with later admission bounds. Retained positive evidence
-remains available. Restarting creates a new instance that cannot certify
-absence for orders admitted under the old instance. This bounded history is
-not an archival guarantee for sustained private order flow.
+Each journal allocates 8 MiB on the first insert. It uses eight disjoint
+partitions of 2^23 bits, each indexed by a separate word of the order digest.
+Repeated IDs set the same bits. There is no eviction or rotation within a
+publisher instance. False positives become more frequent as the filter fills.
+Full saturation disables absence claims. Restarting creates a new instance
+that cannot certify absence for admissions under the old instance.
+
+The authenticated capabilities response includes the following diagnostics.
+
+- `maxPrunedOrderFilterFillBps` reports the highest occupancy across journals in
+  basis points. Monitor its growth alongside the fraction of unknown receipts.
+- `prunedThroughUnixMs` is the latest inclusive cutoff from incomplete prunes.
+  An admission must be after this cutoff and at or after `coverageSinceUnixMs`.
+  These bounds alone cannot establish absence.
+- `firstCoverageFailure` is null until the publisher detects a permanent loss
+  of coverage. It preserves the reason, observation time and journal position.
+  Position zero is the primary. Staged journals follow in configuration order.
+  Publisher-wide failures have a null position.
 
 New bid records use the version 2 journal envelope. The new reader preserves old
 records and their exact reveal payloads, but treats their exposure metadata as

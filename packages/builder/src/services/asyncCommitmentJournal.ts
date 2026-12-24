@@ -4,7 +4,7 @@ import {ssz} from "@lodestar/types";
 import {defer} from "@lodestar/utils";
 import type {DurablePayload, JournalIdentity, RevealRecord} from "./commitmentJournal.js";
 import {CommitmentJournalError} from "./commitmentJournalError.js";
-import type {JournalExposure} from "./orderExposure.js";
+import type {JournalCoverageFailure, JournalExposure} from "./orderExposure.js";
 import {parseOrderMetadata, sameOrderMetadata} from "./orderMetadata.js";
 import type {BuiltPayload, StoredPayload} from "./payloadStore.js";
 
@@ -51,6 +51,9 @@ export type JournalReply = {
   reference?: DurablePayload;
   exposure?: JournalExposure;
   coverageLost?: boolean;
+  coverageFailure?: JournalCoverageFailure;
+  prunedThroughUnixMs?: number;
+  prunedOrderFilterFillBps?: number;
   workerMs?: number;
   syncMs?: number;
 };
@@ -90,7 +93,9 @@ export class AsyncCommitmentJournal {
   private pendingOffers = 0;
   private nextId = 1;
   private failure?: Error;
-  private exposureUncertain = false;
+  private coverageFailure?: JournalCoverageFailure;
+  private prunedThrough = 0;
+  private filterFillBps = 0;
   private readonly sharedRetentions = new Set<Promise<void>>();
   private closing = false;
   private initialized = false;
@@ -209,8 +214,20 @@ export class AsyncCommitmentJournal {
     return this.enqueue({kind: "prune", slot}, 0) as Promise<void>;
   }
 
+  get prunedOrderFilterFillBps(): number {
+    return this.filterFillBps;
+  }
+
+  get prunedThroughUnixMs(): number {
+    return this.prunedThrough;
+  }
+
+  get exposureFailureReason(): JournalCoverageFailure | undefined {
+    return this.coverageFailure;
+  }
+
   isHealthy(): boolean {
-    return this.initialized && !this.failure && !this.closing && !this.exposureUncertain;
+    return this.initialized && !this.failure && !this.closing && !this.coverageFailure;
   }
 
   async queryExposure(orderId: string, admittedAtUnixMs: number): Promise<JournalExposure> {
@@ -274,7 +291,7 @@ export class AsyncCommitmentJournal {
         // The caller stops waiting, but a slow disk can still complete. Keep
         // ownership until the late reply so pending reveals can then proceed.
         this.active.timedOut = true;
-        this.exposureUncertain = true;
+        this.coverageFailure ??= "worker_timeout";
         this.active.result.reject(new CommitmentJournalError("COMMITMENT_WORKER_TIMEOUT", true));
       }
     }, OPERATION_TIMEOUT);
@@ -315,7 +332,10 @@ export class AsyncCommitmentJournal {
 
   private onReply(reply: JournalReply): void {
     clearTimeout(this.timer);
-    if (reply.coverageLost) this.exposureUncertain = true;
+    // A worker without diagnostics can still report lost coverage.
+    this.coverageFailure ??= reply.coverageFailure ?? (reply.coverageLost ? "worker_unavailable" : undefined);
+    if (reply.prunedThroughUnixMs !== undefined) this.prunedThrough = reply.prunedThroughUnixMs;
+    if (reply.prunedOrderFilterFillBps !== undefined) this.filterFillBps = reply.prunedOrderFilterFillBps;
     if (reply.id === 0) {
       if (this.initialized) this.fail(Error("COMMITMENT_WORKER_RESPONSE"));
       else if (reply.error) this.fail(Error(reply.error));
@@ -342,7 +362,8 @@ export class AsyncCommitmentJournal {
       // This refusal is checked before any journal write/link, including after
       // recovery. It cannot make an earlier exposure uncertain.
       const admissionRefused = reply.error === "COMMITMENT_SLOT_ADMISSION_LIMIT";
-      if (!admissionRefused && reply.error !== "COMMITMENT_REFERENCE_UNAVAILABLE") this.exposureUncertain = true;
+      if (!admissionRefused && reply.error !== "COMMITMENT_REFERENCE_UNAVAILABLE")
+        this.coverageFailure ??= "worker_error";
       pending.result.reject(new CommitmentJournalError(reply.error, !admissionRefused));
     } else {
       if (pending.operation.kind === "retain" && reply.reference)

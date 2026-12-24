@@ -20,12 +20,14 @@ import {
 } from "./commitmentLimits.js";
 import {
   EXPOSURE_CLOCK_TOLERANCE_MS,
+  type JournalCoverageFailure,
   type JournalExposure,
   MAX_EXPOSURE_COMMITMENTS,
   type OrderCommitment,
 } from "./orderExposure.js";
 import {type OrderMetadata, isOrderOfferAllowed, parseOrderMetadata, sameOrderMetadata} from "./orderMetadata.js";
 import {PayloadStore, StoredPayload} from "./payloadStore.js";
+import {PrunedOrderIds} from "./prunedOrderIds.js";
 
 const KEEP_SLOTS = BID_HISTORY_SLOTS;
 const MAX_BYTES = MAX_COMMITMENT_JOURNAL_BYTES;
@@ -35,7 +37,6 @@ const MAX_FILES = MAX_COMMITMENT_JOURNAL_FILES;
 // charges encoded records, not heap usage, and remains independently fail-closed.
 const MAX_EXPOSURE_BYTES = 64 * 1024 * 1024;
 const MAX_EXPOSURE_FILE_BYTES = 32 * 1024;
-const MAX_FORGOTTEN_ORDER_IDS = 8192;
 const recordName = /^(payload|bid|reveal|blob)-(\d+)-(0x[0-9a-f]{64})\.(json|bin)$/;
 const BLOB_BYTES = FIELD_ELEMENTS_PER_BLOB * 32;
 const COMMITMENT_BYTES = 48;
@@ -94,9 +95,9 @@ export class CommitmentJournal {
     {metadata?: OrderMetadata; commitment: OrderCommitment | null; bytes: number}
   >();
   private exposureBytes = 0;
-  private exposureIncomplete = false;
+  private exposureFailure?: JournalCoverageFailure;
   private prunedThroughUnixMs = 0;
-  private readonly forgottenOrderIds = new Set<string>();
+  private readonly prunedOrderIds = new PrunedOrderIds();
   private readonly exposureClock = {unix: Date.now(), monotonic: performance.now()};
   private lastExposureUnixMs = this.exposureClock.unix;
 
@@ -161,7 +162,7 @@ export class CommitmentJournal {
           this.exposure.size >= MAX_FILES ||
           this.exposureBytes + size > MAX_EXPOSURE_BYTES
         ) {
-          this.exposureIncomplete = true;
+          this.exposureFailure ??= "index_limit";
         } else {
           this.indexExposure(name, this.read(name), size);
         }
@@ -551,24 +552,17 @@ export class CommitmentJournal {
       if (match[1] === "bid") {
         const record = this.exposure.get(name);
         const ids = record?.metadata?.orderIds;
-        if (ids && record?.commitment && !this.exposureIncomplete) {
-          for (const id of ids) {
-            if (!this.forgottenOrderIds.has(id) && this.forgottenOrderIds.size === MAX_FORGOTTEN_ORDER_IDS) {
-              this.exposureIncomplete = true;
-              break;
-            }
-            this.forgottenOrderIds.add(id);
-          }
+        if (ids && record?.commitment && !this.exposureFailure) {
+          for (const id of ids) this.prunedOrderIds.add(id);
+          if (this.prunedOrderIds.fillBps === 10_000) this.exposureFailure ??= "pruned_filter_full";
         }
-        if (!ids || !record?.commitment || this.exposureIncomplete) {
+        if (!ids || !record?.commitment || this.exposureFailure) {
           this.prunedThroughUnixMs = Math.max(
             this.prunedThroughUnixMs,
             record?.commitment?.possibleExposureAtUnixMs ?? 0,
             pruneBoundary
           );
         }
-        // Lost exact IDs cannot regain absence through a later admission bound.
-        if (this.exposureIncomplete) this.forgottenOrderIds.clear();
         this.exposureBytes -= record?.bytes ?? 0;
         this.exposure.delete(name);
       }
@@ -592,17 +586,28 @@ export class CommitmentJournal {
     // prunes by slot before serving; it never makes expired offers eligible again.
   }
 
+  get prunedOrderFilterFillBps(): number {
+    return this.prunedOrderIds.fillBps;
+  }
+
+  get exposurePrunedThroughUnixMs(): number {
+    return this.prunedThroughUnixMs;
+  }
+
+  get exposureFailureReason(): JournalCoverageFailure | undefined {
+    return this.exposureFailure ?? (this.failed ? "journal_failed" : undefined);
+  }
+
   hasExposureCoverage(): boolean {
-    return !this.failed && !this.exposureIncomplete;
+    return this.exposureFailureReason === undefined;
   }
 
   queryExposure(orderId: string, admittedAtUnixMs: number): JournalExposure {
     this.checkExposureClock();
     let coverageComplete =
-      !this.failed &&
-      !this.exposureIncomplete &&
+      this.hasExposureCoverage() &&
       admittedAtUnixMs > this.prunedThroughUnixMs &&
-      !this.forgottenOrderIds.has(orderId);
+      !this.prunedOrderIds.mightContain(orderId);
     const commitments: OrderCommitment[] = [];
     let commitmentCount = 0;
     for (const {metadata, commitment} of this.exposure.values()) {
@@ -679,7 +684,7 @@ export class CommitmentJournal {
     const now = Date.now();
     const expected = this.exposureClock.unix + performance.now() - this.exposureClock.monotonic;
     if (now < this.lastExposureUnixMs || Math.abs(now - expected) > EXPOSURE_CLOCK_TOLERANCE_MS)
-      this.exposureIncomplete = true;
+      this.exposureFailure ??= "journal_clock";
     this.lastExposureUnixMs = now;
     // Cover both publisher/worker clock tolerances and millisecond rounding. A prune cannot
     // make a prior admission look newer merely because a signed record was backdated.
@@ -692,7 +697,7 @@ export class CommitmentJournal {
       this.exposure.size >= MAX_FILES ||
       this.exposureBytes + bytes > MAX_EXPOSURE_BYTES
     ) {
-      this.exposureIncomplete = true;
+      this.exposureFailure ??= "index_limit";
       return;
     }
     const decoded = decodeBidRecord(data);
