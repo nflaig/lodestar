@@ -16,6 +16,7 @@ import type {IBlsVerifier} from "../../chain/bls/index.js";
 import {Metrics} from "../../metrics/metrics.js";
 import {IClock} from "../../util/clock.js";
 import {StreamedBuilderBid, getExecutionPayloadBidStream} from "./bidStream.js";
+import {BidStreamContext, BuilderBidStreams} from "./bidStreams.js";
 
 const MAX_CONCURRENT_BID_STREAMS = 64;
 
@@ -47,6 +48,8 @@ export type BuilderApiClientOpts = {
   bidRequests?: number;
   /** Prefer the Gloas WebSocket bid stream, falling back to HTTP before an upgrade */
   bidStream?: boolean;
+  /** Receive bids over WebSockets ahead of block production, from builders that support it */
+  bidStreaming?: boolean;
   // Add User-Agent header to all requests
   userAgent?: string;
 };
@@ -111,6 +114,7 @@ export class BuilderApiClient {
   readonly bidDelay: number;
   readonly bidRequests: number;
   private readonly clients = new Map<BuilderUrl, BuilderApi>();
+  private readonly bidStreams: BuilderBidStreams | null;
   private activeStreams = 0;
   private streamAgent?: Agent;
   private bidAttemptSequence = 0;
@@ -127,7 +131,27 @@ export class BuilderApiClient {
     this.bidDeadline = opts.bidDeadline ?? DEFAULT_BUILDER_BID_DEADLINE_MS;
     this.bidDelay = opts.bidDelay ?? DEFAULT_BUILDER_BID_DELAY_MS;
     this.bidRequests = opts.bidRequests ?? DEFAULT_BUILDER_BID_REQUESTS;
-    signal?.addEventListener("abort", () => this.streamAgent?.destroy(), {once: true});
+    // A prepared stream covers one slot-relative auction. A delayed or repeated request has
+    // its own budget and belongs to the per-round transport instead.
+    if (opts.bidStreaming && (opts.bidStream || this.bidDelay !== 0 || this.bidRequests !== 1)) {
+      throw Error("builder.bidStreaming requires a single immediate round with builder.bidStream disabled");
+    }
+    signal?.addEventListener("abort", () => this.close(), {once: true});
+    this.bidStreams = opts.bidStreaming
+      ? new BuilderBidStreams(
+          {bidDeadline: this.bidDeadline, userAgent: opts.userAgent},
+          {config, clock, metrics, logger}
+        )
+      : null;
+  }
+
+  openBidStreams(context: BidStreamContext): void {
+    this.bidStreams?.open(context);
+  }
+
+  close(): void {
+    this.bidStreams?.close();
+    this.streamAgent?.destroy();
   }
 
   /** Time from now until the last bid request of the slot reaches its deadline */
@@ -209,12 +233,38 @@ export class BuilderApiClient {
         }
         await Promise.all(
           requests.map(async ({requestKey, url, entry}) => {
-            this.metrics?.builderApi.bidRequests.inc();
             try {
               const key = `${roundIndex}-${requestKey}`;
               const collect = (bid: StreamedBuilderBid): void => {
                 if (!streamSignal.aborted) candidates.set(key, {requestKey, bid: {url, entry, ...bid}});
               };
+              if (this.bidStreams !== null) {
+                const context = {slot, parentHash, parentRoot, proposerPubkey};
+                const result = await this.bidStreams.takeBid(context, url, entry.auth.message.data);
+                if (typeof result !== "string") {
+                  this.metrics?.builderApi.bidsReceived.inc();
+                  this.metrics?.builderApi.bidSource.inc({source: "stream"});
+                  this.metrics?.builderApi.bidStreamBidAge.observe(
+                    Math.max(0, this.clock.msFromSlot(slot) - result.receivedMs) / 1000
+                  );
+                  collect(result);
+                  return;
+                }
+
+                if (result === "no_bid") {
+                  this.metrics?.builderApi.bidStreamNoBid.inc();
+                  this.logger?.debug("No bid received on builder bid stream", {slot, builder: toPrintableUrl(url)});
+                  return;
+                }
+                this.metrics?.builderApi.bidStreamFallbacks.inc({reason: result});
+                this.logger?.debug("Requesting builder bid over HTTP", {
+                  slot,
+                  builder: toPrintableUrl(url),
+                  reason: result,
+                });
+              }
+
+              this.metrics?.builderApi.bidRequests.inc();
               const client = await this.getOrCreateClient(url, proposerPubkey, entry.auth);
               const bid = await this.requestBid(
                 client,
@@ -380,7 +430,10 @@ export class BuilderApiClient {
               }
             : {}),
         });
-        if (result.upgraded || signal.aborted || timeoutMs <= 0) return result.bid;
+        if (result.upgraded || signal.aborted || timeoutMs <= 0) {
+          if (result.bid) this.metrics?.builderApi.bidSource.inc({source: "stream"});
+          return result.bid;
+        }
         logTiming("http_fallback", performance.now(), {timeoutMs, requestTimeoutMs});
       } finally {
         this.activeStreams--;
@@ -402,6 +455,7 @@ export class BuilderApiClient {
       const signedBid = res.value();
       const bid = signedBid ? {signedBid, receivedMs: this.clock.msFromSlot(slot)} : undefined;
       const decodedAt = performance.now();
+      if (bid) this.metrics?.builderApi.bidSource.inc({source: "http"});
       logTiming("http_decoded", decodedAt, {
         ...dispatchTiming,
         dispatchBudgetSlackMs: dispatchedAt + timeoutMs - decodedAt,
@@ -450,6 +504,7 @@ export class BuilderApiClient {
   ): Promise<void> {
     try {
       const client = await this.getOrCreateClient(url, proposerPubkey, request.auth);
+      this.bidStreams?.addBuilder(url, proposerPubkey, request.auth);
       (await client.submitBuilderPreferences({proposerPubkey, request})).assertOk();
       this.metrics?.builderApi.preferencesForwarded.inc({status: "success"});
     } catch (e) {

@@ -42,6 +42,8 @@ export type ExecutionBuilderHttpOpts = {
   bidRequests?: number;
   /** Gloas only, use a WebSocket stream for each bid request round */
   bidStream?: boolean;
+  /** Post-gloas only, stream execution payload bids over WebSockets ahead of proposals */
+  bidStreaming?: boolean;
 
   // Only required for merge-mock runs, no need to expose it to cli
   issueLocalFcUWithFeeRecipient?: string;
@@ -57,6 +59,7 @@ export const defaultExecutionBuilderHttpOpts: ExecutionBuilderHttpOpts = {
   bidDelay: DEFAULT_BUILDER_BID_DELAY_MS,
   bidRequests: DEFAULT_BUILDER_BID_REQUESTS,
   bidStream: false,
+  bidStreaming: false,
 };
 
 export enum BuilderStatus {

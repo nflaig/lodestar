@@ -39,6 +39,7 @@ import {
   BeaconBlock,
   BlindedBeaconBlock,
   BlockContents,
+  BuilderIndex,
   Bytes32,
   CommitteeIndex,
   Epoch,
@@ -971,6 +972,10 @@ export function getValidatorApi(
 
       const parentBlock = chain.getProposerHead(slot);
       const {blockRoot: parentBlockRootHex, slot: parentSlot} = parentBlock;
+      if (slot <= parentSlot) {
+        throw new ApiError(400, `Requested slot ${slot} must be after parent slot ${parentSlot}`);
+      }
+
       const parentBlockRoot = fromHex(parentBlockRootHex);
       // An optimistic validator MUST NOT produce a block
       if (isOptimisticBlock(parentBlock)) {
@@ -995,6 +1000,10 @@ export function getValidatorApi(
         throw new ApiError(500, `Unknown parent block hash for proposal parent ${parentBlockRootHex}`);
       }
       const circuitBreakerActive = chain.builderCircuitBreaker.isActive(slot, parentBlock);
+      // getProposerHead recomputed the head, so the builder of the previous slot's block can be checked now
+      chain.builderCircuitBreaker.updateBans(slot);
+      const isBuilderEligible = (builderIndex: BuilderIndex): boolean =>
+        !chain.builderCircuitBreaker.isBuilderBanned(builderIndex, slot);
 
       // use abort controller to stop waiting for the bid block if the engine block will be selected
       const controller = new AbortController();
@@ -1024,7 +1033,8 @@ export function getValidatorApi(
       const builderBidExpected =
         builderConfig.builders.length > 0 ||
         (!circuitBreakerActive &&
-          chain.executionPayloadBidPool.getBestBid(slot, bidParentBlockHash, parentBlockRootHex) !== null);
+          chain.executionPayloadBidPool.getBestBid(slot, bidParentBlockHash, parentBlockRootHex, isBuilderEligible) !==
+            null);
 
       // Cutoff time into the slot, ensures a slow local payload build does not delay the proposal when a
       // builder bid block is available (and vice versa). Each timer waits for the time left until the cutoff
@@ -1058,7 +1068,7 @@ export function getValidatorApi(
 
         let p2pBid: PooledExecutionPayloadBid | null = circuitBreakerActive
           ? null
-          : chain.executionPayloadBidPool.getBestBid(slot, bidParentBlockHash, parentBlockRootHex);
+          : chain.executionPayloadBidPool.getBestBid(slot, bidParentBlockHash, parentBlockRootHex, isBuilderEligible);
         // Discard p2p bids below the proposer's configured floor on the total payment.
         // A p2p bid's total is just its value since gossip validation enforces executionPayment=0.
         if (p2pBid !== null && BigInt(p2pBid.signedBid.message.value) < builderConfig.minBid) {
@@ -1076,6 +1086,16 @@ export function getValidatorApi(
         const candidates = (
           await Promise.all(
             builderApiBids.map(async ({url, entry, signedBid, receivedMs}): Promise<BidCandidate | null> => {
+              const {builderIndex} = signedBid.message;
+              if (!isBuilderEligible(builderIndex)) {
+                metrics?.builderCircuitBreaker.filteredBids.inc({source: "api"});
+                logger.info("Ignoring builder API bid from banned builder", {
+                  slot,
+                  builder: toPrintableUrl(url),
+                  builderIndex,
+                });
+                return null;
+              }
               try {
                 await validateBuilderApiExecutionPayloadBid(chain, signedBid, {
                   slot,
@@ -1954,6 +1974,13 @@ export function getValidatorApi(
               committeeValidatorIndices
             );
             metrics?.opPool.aggregatedAttestationPool.apiInsertOutcome.inc({insertOutcome});
+
+            // Gossip does not deliver our own messages back to us, the votes only reach fork choice here
+            try {
+              chain.forkChoice.onAttestation(indexedAttestation, attDataRootHex);
+            } catch (e) {
+              logger.debug("Error adding api aggregate and proof to forkchoice", {slot}, e as Error);
+            }
 
             const sentPeers = await network.publishBeaconAggregateAndProof(signedAggregateAndProof);
             chain.validatorMonitor?.onPoolSubmitAggregatedAttestation(seenTimestampSec, indexedAttestation, sentPeers);

@@ -41,6 +41,13 @@ type TestServer = {http: Server; ws: WebSocketServer; sockets: Set<Socket>; url:
 const servers: TestServer[] = [];
 
 describe("execution/builder/apiClient stream integration", () => {
+  it.each([{bidStream: true}, {bidStream: false, bidRequests: 2}, {bidStream: false, bidDelay: 1}])(
+    "rejects a pre-opened auction mixed with per-round settings %o",
+    (opts) => {
+      expect(() => makeClient({...opts, bidStreaming: true})).toThrow("builder.bidStreaming");
+    }
+  );
+
   beforeEach(() => {
     vi.resetAllMocks();
     verifySignatureSets.mockResolvedValue(true);

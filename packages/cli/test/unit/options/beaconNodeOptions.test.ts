@@ -152,8 +152,10 @@ describe("options / beaconNodeOptions", () => {
       "builder.bidDelay": 0,
       "builder.bidRequests": 1,
       "builder.bidStream": true,
+      "builder.bidStreaming": false,
       "builder.faultInspectionWindow": 32,
       "builder.allowedFaults": 8,
+      "builder.banSlots": 16,
 
       metrics: true,
       "metrics.port": 8765,
@@ -250,6 +252,7 @@ describe("options / beaconNodeOptions", () => {
         maxCPStateEpochsOnDisk: 1000,
         faultInspectionWindow: 32,
         allowedFaults: 8,
+        builderBanSlots: 16,
         pruneHistory: true,
       },
       executionEngine: {
@@ -266,6 +269,7 @@ describe("options / beaconNodeOptions", () => {
         bidDelay: 0,
         bidRequests: 1,
         bidStream: true,
+        bidStreaming: false,
         faultInspectionWindow: 32,
         allowedFaults: 8,
       },

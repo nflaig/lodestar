@@ -86,7 +86,6 @@
     "@lodestar/validator": "workspace:^",
     "@multiformats/multiaddr": "^13.0.1",
     "deepmerge": "^4.3.1",
-    "ethers": "^6.7.0",
     "fastify": "^5.8.1",
     "find-up": "^6.3.0",
     "inquirer": "^9.1.5",
@@ -94,7 +93,7 @@
     "proper-lockfile": "^4.1.2",
     "source-map-support": "^0.5.21",
     "uint8arrays": "^5.0.1",
-    "ws": "8.22.0",
+    "ws": "^8.23.4",
     "yargs": "^17.7.1"
   },
   "devDependencies": {
@@ -105,7 +104,7 @@
     "@types/js-yaml": "^4.0.5",
     "@types/proper-lockfile": "^4.1.4",
     "@types/tmp": "^0.2.3",
-    "@types/ws": "8.5.5",
+    "@types/ws": "^8.18.2",
     "@types/yargs": "^17.0.24",
     "debug": "^4.4.3",
     "ethereum-cryptography": "^2.2.1",
