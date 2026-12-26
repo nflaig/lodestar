@@ -20,15 +20,30 @@ describe("Gloas registry projection", () => {
     const {chain, forkChoice} = modules;
     const head = generateProtoBlock({slot: forkSlot - 1, blockRoot, executionStatus: ExecutionStatus.Valid});
     forkChoice.getHead.mockReturnValue(head);
-    Object.defineProperty(chain.clock, "currentSlot", {value: head.slot});
+    Object.defineProperty(chain.clock, "currentSlot", {value: head.slot, configurable: true});
     Object.assign(chain.opts, {emitPayloadAttributes: true});
     const state = generateState({slot: forkSlot}, config, true);
     const view = new BeaconStateView(
       createCachedBeaconState(state, {config: createBeaconConfig(config, state.genesisValidatorsRoot), pubkeyCache})
     );
     chain.regen.getBlockSlotState.mockResolvedValue(view);
-    return {api: getBeaconStateApi(modules), head, chain, forkChoice};
+    return {api: getBeaconStateApi(modules), config, head, chain, forkChoice};
   }
+  it("refuses distant, stale, post-fork and unscheduled projections", async () => {
+    const {api, chain, forkChoice, head, config} = setup();
+    for (const [slot, now] of [
+      [forkSlot - SLOTS_PER_EPOCH - 1, forkSlot - SLOTS_PER_EPOCH - 1],
+      [forkSlot - 4, forkSlot - 1],
+      [forkSlot, forkSlot],
+    ]) {
+      Object.defineProperty(chain.clock, "currentSlot", {value: now, configurable: true});
+      forkChoice.getHead.mockReturnValueOnce({...head, slot});
+      await expect(api.getStateBuilders({stateId})).rejects.toThrow("GLOAS_PROJECTION_UNAVAILABLE");
+    }
+    Object.assign(config, {GLOAS_FORK_EPOCH: Infinity});
+    await expect(api.getStateBuilders({stateId})).rejects.toThrow("GLOAS_PROJECTION_UNAVAILABLE");
+    expect(chain.regen.getBlockSlotState).not.toHaveBeenCalled();
+  });
   it("reads a projected upgrade only for the current verified parent", async () => {
     const {api, chain, head} = setup();
     const result = await api.getStateBuilders({stateId});

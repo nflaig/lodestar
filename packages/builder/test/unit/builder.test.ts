@@ -10,6 +10,7 @@ import {BUILDER_INDEX_SELF_BUILD, ForkName, SLOTS_PER_EPOCH} from "@lodestar/par
 import {ssz} from "@lodestar/types";
 import {ErrorAborted, defer, toHex, toRootHex} from "@lodestar/utils";
 import {Builder, BuilderModules} from "../../src/builder.js";
+import {ForkRegistry} from "../../src/forkRegistry.js";
 import {AsyncCommitmentJournal} from "../../src/services/asyncCommitmentJournal.js";
 import {BlockObserver, ObservedBlock} from "../../src/services/blockObserver.js";
 import {BuilderSigner} from "../../src/services/builderSigner.js";
@@ -611,6 +612,89 @@ describe("Builder", () => {
     await builder.close();
     await clock.tickSlotFns(2, controller.signal);
     expect(api.beacon.getProposerPreferences).toHaveBeenCalledTimes(2);
+  });
+
+  describe("projected registry event gate", () => {
+    async function setup() {
+      const pubkey = Buffer.alloc(48, 1);
+      const root = Buffer.alloc(32, 3);
+      modules.opts.config = getConfig(ForkName.gloas, 1);
+      const meta = {executionOptimistic: false, finalized: false};
+      api.beacon.getBlockHeader.mockResolvedValue(
+        mockApiResponse({
+          data: {header: ssz.phase0.SignedBeaconBlockHeader.defaultValue(), root, canonical: true},
+          meta,
+        })
+      );
+      api.beacon.getStateBuilders.mockResolvedValue(
+        mockApiResponse({data: mockGetStateBuildersResponse(1, {pubkey, balance: 30, status: "active"}).value(), meta})
+      );
+      modules.forkRegistry = await ForkRegistry.load(api, ["0x" + pubkey.toString("hex")], "1", controller.signal);
+      const verify = vi.spyOn(modules.forkRegistry, "verify");
+      const bid = vi.spyOn(modules.bidder, "onPayloadAttributes").mockResolvedValue();
+      const refresh = vi.spyOn(modules.builderStatusTracker, "fetchPaymentSnapshot").mockResolvedValue(null);
+      const poll = vi.spyOn(modules.builderStatusTracker, "poll").mockResolvedValue(true);
+      clock.currentSlot = SLOTS_PER_EPOCH;
+      new Builder(modules);
+      const {onEvent} = api.events.eventstream.mock.calls[0][0];
+      function emit(slot: number) {
+        const data = ssz.gloas.SSEPayloadAttributes.defaultValue();
+        data.proposalSlot = slot;
+        data.parentBlockRoot = root;
+        onEvent({type: EventType.payloadAttributes, message: {version: ForkName.gloas, data}});
+      }
+      return {verify, bid, refresh, poll, emit, root};
+    }
+    it("blocks early, mismatched and unavailable parents until verified", async () => {
+      const {verify, bid, emit, root} = await setup();
+      emit(SLOTS_PER_EPOCH - 1);
+      expect(verify).not.toHaveBeenCalled();
+      verify.mockRejectedValueOnce(Error("FORK_REGISTRY_MISMATCH"));
+      emit(SLOTS_PER_EPOCH);
+      await vi.waitFor(() => expect(logger.warn).toHaveBeenCalled());
+      expect(bid).not.toHaveBeenCalled();
+      emit(SLOTS_PER_EPOCH);
+      await vi.waitFor(() => expect(bid).toHaveBeenCalledOnce());
+      expect(verify).toHaveBeenCalledWith(toRootHex(root));
+    });
+    it("keeps checking the selected Fulu parent after a missed fork slot", async () => {
+      const {emit, verify, bid, refresh} = await setup();
+      emit(SLOTS_PER_EPOCH + 1);
+      await vi.waitFor(() => expect(bid).toHaveBeenCalledOnce());
+      expect(refresh).toHaveBeenCalledOnce();
+      expect(verify).toHaveBeenCalledOnce();
+    });
+    it("joins an overlapping Fulu epoch read and refreshes the Gloas state before dispatch", async () => {
+      const {emit, verify, bid, refresh, poll, root} = await setup();
+      let release!: (value: null) => void;
+      const blocked = new Promise<null>((resolve) => {
+        release = resolve;
+      });
+      refresh
+        .mockReturnValueOnce(blocked)
+        .mockResolvedValue({slot: SLOTS_PER_EPOCH, state: toRootHex(root), pending: new Map()});
+      const epoch = clock.tickEpochFns(1, controller.signal);
+      await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+      emit(SLOTS_PER_EPOCH + 1);
+      expect(bid).not.toHaveBeenCalled();
+      release(null);
+      await epoch;
+      await vi.waitFor(() => expect(bid).toHaveBeenCalledOnce());
+      expect(refresh).toHaveBeenCalledTimes(2);
+      expect(poll).toHaveBeenCalledOnce();
+      expect(verify).not.toHaveBeenCalled();
+    });
+    it("refuses a failed poll and projection then recovers on the next event", async () => {
+      const {emit, verify, bid, refresh, root} = await setup();
+      verify.mockRejectedValueOnce(Error("GLOAS_PROJECTION_UNAVAILABLE"));
+      emit(SLOTS_PER_EPOCH + 1);
+      await vi.waitFor(() => expect(verify).toHaveBeenCalledOnce());
+      expect(bid).not.toHaveBeenCalled();
+      refresh.mockResolvedValue({slot: SLOTS_PER_EPOCH, state: toRootHex(root), pending: new Map()});
+      emit(SLOTS_PER_EPOCH + 1);
+      await vi.waitFor(() => expect(bid).toHaveBeenCalledOnce());
+      expect(verify).toHaveBeenCalledOnce();
+    });
   });
 
   it("dispatches payload attributes to the bidder and observed blocks to the revealer", async () => {

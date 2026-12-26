@@ -6,6 +6,7 @@ import {getApiClientStub, mockApiResponse} from "./utils/apiStub.js";
 import {mockGetStateBuildersResponse} from "./utils/mocks.js";
 
 describe("projected builder identities", () => {
+  const signal = new AbortController().signal;
   const root = Buffer.alloc(32, 3);
   const pubkey = Buffer.alloc(48, 4);
   const key = toHex(pubkey);
@@ -21,20 +22,26 @@ describe("projected builder identities", () => {
   }
   it("verifies the startup key and rechecks the proposal parent while keeping a conservative balance", async () => {
     const api = setup();
-    const registry = await ForkRegistry.load(api, [key], "5");
-    expect(api.beacon.getStateBuilders).toHaveBeenLastCalledWith({stateId: "gloas-" + toHex(root), builderIds: [key]});
+    const registry = await ForkRegistry.load(api, [key], "5", signal);
+    expect(api.beacon.getStateBuilders).toHaveBeenLastCalledWith(
+      {stateId: "gloas-" + toHex(root), builderIds: [key]},
+      {signal, timeoutMs: 2000}
+    );
     expect(registry.identities.get(key)).toEqual({index: 5, balanceGwei: 40});
     api.beacon.getStateBuilders.mockResolvedValue(
       mockApiResponse({data: [{...row, builder: {...row.builder, balance: 60}}], meta})
     );
     const parent = toHex(Buffer.alloc(32, 7));
     await registry.verify(parent);
-    expect(api.beacon.getStateBuilders).toHaveBeenLastCalledWith({stateId: "gloas-" + parent, builderIds: [key]});
+    expect(api.beacon.getStateBuilders).toHaveBeenLastCalledWith(
+      {stateId: "gloas-" + parent, builderIds: [key]},
+      {signal, timeoutMs: 2000}
+    );
     expect(registry.identities.get(key)?.balanceGwei).toBe(40);
   });
   it("refuses optimistic projections, lost or reduced deposits and index changes", async () => {
     const api = setup();
-    const registry = await ForkRegistry.load(api, [key], "5");
+    const registry = await ForkRegistry.load(api, [key], "5", signal);
     for (const data of [
       [],
       [row, row],
@@ -47,6 +54,6 @@ describe("projected builder identities", () => {
     }
     api.beacon.getStateBuilders.mockResolvedValue(mockGetStateBuildersResponse(5, {pubkey, balance: 40}));
     await expect(registry.verify(toHex(root))).rejects.toThrow("FORK_REGISTRY_UNVERIFIED");
-    await expect(ForkRegistry.load(api, [key], "5,5")).rejects.toThrow("FORK_REGISTRY_INDICES");
+    await expect(ForkRegistry.load(api, [key], "5,5", signal)).rejects.toThrow("FORK_REGISTRY_INDICES");
   });
 });

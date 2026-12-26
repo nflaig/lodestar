@@ -134,7 +134,7 @@ export class Builder {
   private readonly proposerPreferencesRecovery: ProposerPreferencesRecovery;
   private readonly blockObserver: BlockObserver;
   private readonly builderStatusTracker: BuilderStatusTracker;
-  private builderStatusPolling = false;
+  private statusPoll?: Promise<void>;
   private builderStatusStale = false;
   private readonly controller: AbortController;
   private readonly clock: IClock;
@@ -296,7 +296,7 @@ export class Builder {
     }
     const forkRegistry =
       preFork && opts.projectBuilderIndices !== undefined
-        ? await ForkRegistry.load(api, Array.from(pubkeys), opts.projectBuilderIndices)
+        ? await ForkRegistry.load(api, Array.from(pubkeys), opts.projectBuilderIndices, opts.abortController.signal)
         : undefined;
     const assumed = preFork
       ? (forkRegistry?.identities.get(builderSigner.getPubkeyHex()) ?? opts.assumedIdentity)
@@ -625,8 +625,14 @@ export class Builder {
   }
 
   private async pollBuilderStatus(epoch: Epoch): Promise<void> {
-    if (this.builderStatusPolling || epoch * SLOTS_PER_EPOCH < this.firstBuildSlot) return;
-    this.builderStatusPolling = true;
+    if (epoch * SLOTS_PER_EPOCH < this.firstBuildSlot) return;
+    this.statusPoll ??= this.updateBuilderStatus(epoch).finally(() => {
+      this.statusPoll = undefined;
+    });
+    await this.statusPoll;
+  }
+
+  private async updateBuilderStatus(epoch: Epoch): Promise<void> {
     try {
       this.builderStatusStale = !(await Builder.refreshBalances(
         epoch,
@@ -638,8 +644,6 @@ export class Builder {
     } catch (error) {
       this.builderStatusStale = true;
       if (!isErrorAborted(error)) this.logger.error("Failed to refresh builder balances", {epoch}, error as Error);
-    } finally {
-      this.builderStatusPolling = false;
     }
   }
 
@@ -794,9 +798,14 @@ export class Builder {
             // The first real Gloas state can arrive after the epoch poll.
             // Refresh immediately rather than missing the next proposal.
             if (event.message.data.proposalSlot > this.firstBuildSlot) {
-              await this.pollBuilderStatus(Math.floor(this.clock.getCurrentSlot() / SLOTS_PER_EPOCH));
+              const epoch = Math.floor(this.clock.getCurrentSlot() / SLOTS_PER_EPOCH);
+              const joined = this.statusPoll !== undefined;
+              await this.pollBuilderStatus(epoch);
+              // The epoch poll might still have read a pre-upgrade head.
+              if (joined && this.forkRegistry) await this.pollBuilderStatus(epoch);
             }
             await this.forkRegistry?.verify(toRootHex(event.message.data.parentBlockRoot));
+            if (signal.aborted) return;
           }
           await this.bidder.onPayloadAttributes(event.message);
           break;
