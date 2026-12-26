@@ -640,6 +640,8 @@ export class Builder {
         this.ledger,
         this.gossipIdentities
       ));
+      // After a complete live poll, all identities are bound to the active
+      // registry, including for any late events on older parents.
       if (!this.builderStatusStale) this.forkRegistry = undefined;
     } catch (error) {
       this.builderStatusStale = true;
@@ -804,7 +806,11 @@ export class Builder {
               // The epoch poll might still have read a pre-upgrade head.
               if (joined && this.forkRegistry) await this.pollBuilderStatus(epoch);
             }
-            await this.forkRegistry?.verify(toRootHex(event.message.data.parentBlockRoot));
+            const {proposalSlot, parentBlockRoot} = event.message.data;
+            await this.forkRegistry?.verify(
+              toRootHex(parentBlockRoot),
+              () => this.clock.getCurrentSlot() <= proposalSlot
+            );
             if (signal.aborted) return;
           }
           await this.bidder.onPayloadAttributes(event.message);

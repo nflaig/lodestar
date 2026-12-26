@@ -655,7 +655,7 @@ describe("Builder", () => {
       expect(bid).not.toHaveBeenCalled();
       emit(SLOTS_PER_EPOCH);
       await vi.waitFor(() => expect(bid).toHaveBeenCalledOnce());
-      expect(verify).toHaveBeenCalledWith(toRootHex(root));
+      expect(verify).toHaveBeenCalledWith(toRootHex(root), expect.any(Function));
     });
     it("keeps checking the selected Fulu parent after a missed fork slot", async () => {
       const {emit, verify, bid, refresh} = await setup();

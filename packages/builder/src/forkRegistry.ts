@@ -28,7 +28,7 @@ export class ForkRegistry {
         const head = await api.beacon.getBlockHeader({blockId: "head"}, {signal, timeoutMs: 2000});
         head.assertOk();
         const {root} = head.value();
-        const confirmed = await new ForkRegistry(api, signal, expected).verify(toHex(root));
+        const confirmed = await new ForkRegistry(api, signal, expected).fetchProjection(toHex(root), 10_000);
         return new ForkRegistry(api, signal, confirmed);
       },
       {
@@ -43,13 +43,22 @@ export class ForkRegistry {
     );
   }
 
-  async verify(root: string): Promise<Map<string, AssumedBuilderIdentity>> {
+  async verify(root: string, isCurrent: () => boolean): Promise<Map<string, AssumedBuilderIdentity>> {
+    return retry(() => this.fetchProjection(root, 2000), {
+      retries: 1,
+      retryDelay: 0,
+      signal: this.signal,
+      shouldRetry: (error) => isCurrent() && (error instanceof TimeoutError || isFetchError(error)),
+    });
+  }
+
+  private async fetchProjection(root: string, timeoutMs: number): Promise<Map<string, AssumedBuilderIdentity>> {
     const response = await this.api.beacon.getStateBuilders(
       {
         stateId: "gloas-" + root,
         builderIds: Array.from(this.identities.keys()),
       },
-      {signal: this.signal, timeoutMs: 2000}
+      {signal: this.signal, timeoutMs}
     );
     response.assertOk();
     if (response.meta().executionOptimistic !== false || response.meta().finalized !== false) {
