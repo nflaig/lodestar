@@ -409,9 +409,9 @@ export class Builder {
     try {
       for (const entry of additional) {
         const signer = new BuilderSigner(config, entry.keypair, assertCanSign);
-        const assumedGossip = preFork
-          ? (forkRegistry?.identities.get(signer.getPubkeyHex()) ?? entry.assumedIdentity)
-          : undefined;
+        const assumedGossip =
+          forkRegistry?.identities.get(signer.getPubkeyHex()) ??
+          (clock.getCurrentEpoch() < config.GLOAS_FORK_EPOCH ? entry.assumedIdentity : undefined);
         const identity = assumedGossip
           ? await resolveBuilderIdentity(api, logger, signer.getPubkeyHex(), signal, clock, config, assumedGossip)
           : await resolveGossipBuilderIdentity(api, signer.getPubkeyHex(), signal);
@@ -811,7 +811,7 @@ export class Builder {
               toRootHex(parentBlockRoot),
               () => this.clock.getCurrentSlot() <= proposalSlot
             );
-            if (signal.aborted) return;
+            if (signal.aborted || this.clock.getCurrentSlot() > proposalSlot) return;
           }
           await this.bidder.onPayloadAttributes(event.message);
           break;

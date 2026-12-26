@@ -684,6 +684,23 @@ describe("Builder", () => {
       expect(poll).toHaveBeenCalledOnce();
       expect(verify).not.toHaveBeenCalled();
     });
+    it("drops a proposal that expired during a successful registry poll", async () => {
+      const {emit, bid, refresh, poll, root} = await setup();
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      refresh.mockImplementationOnce(async () => {
+        await blocked;
+        return {slot: SLOTS_PER_EPOCH, state: toRootHex(root), pending: new Map()};
+      });
+      emit(SLOTS_PER_EPOCH + 1);
+      await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+      clock.currentSlot = SLOTS_PER_EPOCH + 2;
+      release();
+      await vi.waitFor(() => expect(poll).toHaveBeenCalledOnce());
+      expect(bid).not.toHaveBeenCalled();
+    });
     it("refuses a failed poll and projection then recovers on the next event", async () => {
       const {emit, verify, bid, refresh, root} = await setup();
       verify.mockRejectedValueOnce(Error("GLOAS_PROJECTION_UNAVAILABLE"));
