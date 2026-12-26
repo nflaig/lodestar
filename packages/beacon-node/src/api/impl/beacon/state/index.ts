@@ -1,5 +1,6 @@
 import {routes} from "@lodestar/api";
 import {ApplicationMethods} from "@lodestar/api/server";
+import {ExecutionStatus} from "@lodestar/fork-choice";
 import {
   EPOCHS_PER_HISTORICAL_VECTOR,
   MIN_SEED_LOOKAHEAD,
@@ -25,6 +26,7 @@ import {
   ssz,
   sszTypesFor,
 } from "@lodestar/types";
+import {RegenCaller} from "../../../../chain/regen/index.js";
 import {ApiError} from "../../errors.js";
 import {ApiModules} from "../../types.js";
 import {assertUniqueItems} from "../../utils.js";
@@ -42,6 +44,38 @@ export function getBeaconStateApi({
   config,
   sync,
 }: Pick<ApiModules, "chain" | "config" | "sync">): ApplicationMethods<routes.beacon.state.Endpoints> {
+  // Private builder-fork extension. Only a local builder feed can project the
+  // next upgrade, only during the last Fulu epoch and only on the current head.
+  // Never label a prediction finalized or alter ordinary Beacon API state IDs.
+  async function getBuilderState(stateId: routes.beacon.StateId) {
+    if (typeof stateId !== "string" || !stateId.startsWith("gloas-")) return getState(stateId);
+    const forkSlot = computeStartSlotAtEpoch(config.GLOAS_FORK_EPOCH);
+    const head = chain.forkChoice.getHead();
+    if (
+      chain.opts.emitPayloadAttributes !== true ||
+      !Number.isSafeInteger(forkSlot) ||
+      head.slot < forkSlot - SLOTS_PER_EPOCH ||
+      head.slot >= forkSlot ||
+      chain.clock.currentSlot < head.slot ||
+      chain.clock.currentSlot - head.slot > 2 ||
+      stateId !== "gloas-" + head.blockRoot ||
+      head.executionStatus !== ExecutionStatus.Valid
+    ) {
+      throw new ApiError(400, "GLOAS_PROJECTION_UNAVAILABLE");
+    }
+    const state = await chain.regen.getBlockSlotState(head, forkSlot, {dontTransferCache: true}, RegenCaller.restApi);
+    const current = chain.forkChoice.getHead();
+    if (
+      current.blockRoot !== head.blockRoot ||
+      current.executionStatus !== ExecutionStatus.Valid ||
+      state.slot !== forkSlot ||
+      chain.clock.currentSlot - current.slot > 2
+    ) {
+      throw new ApiError(409, "GLOAS_PROJECTION_HEAD_CHANGED");
+    }
+    return {state, executionOptimistic: false, finalized: false};
+  }
+
   async function getState(
     stateId: routes.beacon.StateId
   ): Promise<{state: IBeaconStateView; executionOptimistic: boolean; finalized: boolean}> {
@@ -158,7 +192,7 @@ export function getBeaconStateApi({
     },
 
     async getStateBuilders({stateId, builderIds = [], statuses = []}) {
-      const {state, executionOptimistic, finalized} = await getState(stateId);
+      const {state, executionOptimistic, finalized} = await getBuilderState(stateId);
       if (!isStatePostGloas(state)) {
         throw new ApiError(400, `Builders are not supported for pre-gloas state fork=${state.forkName}`);
       }

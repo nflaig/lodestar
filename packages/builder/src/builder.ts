@@ -8,6 +8,7 @@ import {Logger, fromHex, isErrorAborted, toHex, toRootHex} from "@lodestar/utils
 import {BuilderBidStreamApi, getBuilderBidStreamApi} from "./api/bidStream.js";
 import {BuilderApi, BuilderApiOptions, getBuilderApi} from "./api/impl.js";
 import {defaultOptions} from "./defaults.js";
+import {ForkRegistry} from "./forkRegistry.js";
 import {waitForGenesis} from "./genesis.js";
 import {AssumedBuilderIdentity, resolveBuilderIdentity, resolveGossipBuilderIdentity} from "./identity.js";
 import {Metrics} from "./metrics.js";
@@ -66,6 +67,7 @@ export type BuilderModules = {
   signingGuard?: BuilderSigningGuard;
   preferencesCache?: ProposerPreferencesCache;
   gossipIdentities?: GossipIdentity[];
+  forkRegistry?: ForkRegistry;
 };
 
 type GossipIdentity = {
@@ -112,6 +114,7 @@ export type BuilderOptions = {
   };
   /** Identity to use before the Gloas fork, see {@link AssumedBuilderIdentity} */
   assumedIdentity?: AssumedBuilderIdentity;
+  projectBuilderIndices?: string;
 };
 
 // Warn once the beacon node announced heads of this many consecutive slots without emitting the payload attributes
@@ -148,6 +151,7 @@ export class Builder {
   private readonly preferencesCache?: ProposerPreferencesCache;
   private readonly gossipIdentities: GossipIdentity[];
   private readonly firstBuildSlot: Slot;
+  private forkRegistry?: ForkRegistry;
   private latestHeadSlot: Slot | null = null;
   private headSlotsWithoutPayloadAttributes = 0;
   private missingPayloadAttributesWarned = false;
@@ -172,6 +176,7 @@ export class Builder {
     journal,
     signingGuard,
     preferencesCache,
+    forkRegistry,
     gossipIdentities = [],
   }: BuilderModules) {
     this.orderExposure = new OrderExposure([journal, ...gossipIdentities.map((identity) => identity.journal)]);
@@ -181,6 +186,7 @@ export class Builder {
     this.proposerPreferencesTracker = proposerPreferencesTracker;
     this.proposerPreferencesRecovery = proposerPreferencesRecovery;
     this.headTracker = headTracker;
+    this.forkRegistry = forkRegistry;
     this.firstBuildSlot = opts.config.GLOAS_FORK_EPOCH * SLOTS_PER_EPOCH;
     this.clock = clock;
     this.controller = opts.abortController;
@@ -281,7 +287,20 @@ export class Builder {
 
     const clock = new Clock(config, logger, {genesisTime: Number(genesis.genesisTime), ...opts.clock});
 
-    const assumed = clock.getCurrentEpoch() < config.GLOAS_FORK_EPOCH ? opts.assumedIdentity : undefined;
+    const preFork = clock.getCurrentEpoch() < config.GLOAS_FORK_EPOCH;
+    if (
+      opts.projectBuilderIndices !== undefined &&
+      (opts.assumedIdentity || additional.some((id) => id.assumedIdentity))
+    ) {
+      throw Error("FORK_REGISTRY_MIXED_ASSUMPTIONS");
+    }
+    const forkRegistry =
+      preFork && opts.projectBuilderIndices !== undefined
+        ? await ForkRegistry.load(api, Array.from(pubkeys), opts.projectBuilderIndices)
+        : undefined;
+    const assumed = preFork
+      ? (forkRegistry?.identities.get(builderSigner.getPubkeyHex()) ?? opts.assumedIdentity)
+      : undefined;
     const identity = await resolveBuilderIdentity(
       api,
       logger,
@@ -390,7 +409,9 @@ export class Builder {
     try {
       for (const entry of additional) {
         const signer = new BuilderSigner(config, entry.keypair, assertCanSign);
-        const assumedGossip = clock.getCurrentEpoch() < config.GLOAS_FORK_EPOCH ? entry.assumedIdentity : undefined;
+        const assumedGossip = preFork
+          ? (forkRegistry?.identities.get(signer.getPubkeyHex()) ?? entry.assumedIdentity)
+          : undefined;
         const identity = assumedGossip
           ? await resolveBuilderIdentity(api, logger, signer.getPubkeyHex(), signal, clock, config, assumedGossip)
           : await resolveGossipBuilderIdentity(api, signer.getPubkeyHex(), signal);
@@ -549,6 +570,7 @@ export class Builder {
         await Builder.refreshBalances(clock.getCurrentEpoch(), builderStatusTracker, ledger, gossipIdentities);
       }
       return new Builder({
+        forkRegistry,
         preferencesCache,
         gossipIdentities,
         opts,
@@ -612,6 +634,7 @@ export class Builder {
         this.ledger,
         this.gossipIdentities
       ));
+      if (!this.builderStatusStale) this.forkRegistry = undefined;
     } catch (error) {
       this.builderStatusStale = true;
       if (!isErrorAborted(error)) this.logger.error("Failed to refresh builder balances", {epoch}, error as Error);
@@ -766,6 +789,15 @@ export class Builder {
         case routes.events.EventType.payloadAttributes:
           this.headSlotsWithoutPayloadAttributes = 0;
           this.missingPayloadAttributesWarned = false;
+          if (this.forkRegistry) {
+            if (event.message.data.proposalSlot < this.firstBuildSlot) return;
+            // The first real Gloas state can arrive after the epoch poll.
+            // Refresh immediately rather than missing the next proposal.
+            if (event.message.data.proposalSlot > this.firstBuildSlot) {
+              await this.pollBuilderStatus(Math.floor(this.clock.getCurrentSlot() / SLOTS_PER_EPOCH));
+            }
+            await this.forkRegistry?.verify(toRootHex(event.message.data.parentBlockRoot));
+          }
           await this.bidder.onPayloadAttributes(event.message);
           break;
       }
