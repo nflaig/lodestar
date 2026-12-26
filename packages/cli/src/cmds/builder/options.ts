@@ -15,6 +15,7 @@ export type IBuilderCliArgs = LogArgs & {
   keystore: string;
   keystorePassword: string;
   builderPubkey?: string;
+  projectBuilderIndices?: string;
   assumeBuilderIndex?: number;
   assumeBuilderBalanceGwei?: number;
   executionFeeRecipient: string;
@@ -104,6 +105,12 @@ export const builderOptions: CliCommandOptions<IBuilderCliArgs> = {
 
   builderPubkey: {
     description: "Builder's expected public key based on the keystore from 'keystore' option",
+    type: "string",
+  },
+
+  projectBuilderIndices: {
+    description:
+      "During the last Fulu epoch, verify the expected primary and gossip indices against the local beacon node's projected Gloas registry. Use comma-separated indices in signer order.",
     type: "string",
   },
 

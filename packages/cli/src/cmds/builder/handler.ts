@@ -433,6 +433,7 @@ export async function builderHandler(args: IBuilderCliArgs & GlobalArgs): Promis
     builderApi: builderApiOpts,
     proposerPreferences: {sources: proposerPreferencesSources, timeoutMs: proposerPreferencesTimeout},
     assumedIdentity,
+    projectBuilderIndices: args.projectBuilderIndices,
     reveal: {
       requestTimeout: args.requestTimeout,
       cutoffBps: args["reveal.cutoffBps"],
